@@ -104,12 +104,28 @@ import kotlin.math.roundToInt
  * In-memory LRU cache for app launcher icons to eliminate flicker during fast list scrolling.
  */
 object AppIconCache {
-    private val cache = LruCache<String, ImageBitmap>(120)
+    private val cache = LruCache<String, ImageBitmap>(256)
 
     fun get(packageName: String): ImageBitmap? = cache.get(packageName)
 
     fun put(packageName: String, bitmap: ImageBitmap) {
         cache.put(packageName, bitmap)
+    }
+
+    /**
+     * Quietly pre-decodes app icons into RAM on a background thread so fast scrolling
+     * hits memory cache with zero Binder/Bitmap decode spikes mid-fling.
+     */
+    fun preload(context: android.content.Context, packageNames: List<String>) {
+        val pm = context.packageManager
+        for (pkg in packageNames.take(240)) {
+            if (cache.get(pkg) != null) continue
+            try {
+                val drawable = pm.getApplicationIcon(pkg)
+                cache.put(pkg, drawable.toBitmap(120, 120).asImageBitmap())
+            } catch (_: Exception) {
+            }
+        }
     }
 }
 
@@ -117,7 +133,7 @@ object AppIconCache {
  * In-memory LRU cache for contact thumbnail photos.
  */
 object ContactAvatarCache {
-    private val cache = LruCache<String, ImageBitmap>(120)
+    private val cache = LruCache<String, ImageBitmap>(160)
 
     fun get(uri: String): ImageBitmap? = cache.get(uri)
 
@@ -126,16 +142,19 @@ object ContactAvatarCache {
     }
 }
 
+private val AppIconShape = RoundedCornerShape(10.dp)
+
 @Composable
 fun CachedAppIcon(
     packageName: String,
     modifier: Modifier = Modifier
 ) {
-    val context = LocalContext.current
-    var imageBitmap by remember(packageName) { mutableStateOf(AppIconCache.get(packageName)) }
+    val cached = remember(packageName) { AppIconCache.get(packageName) }
+    var imageBitmap by remember(packageName) { mutableStateOf(cached) }
 
-    LaunchedEffect(packageName) {
-        if (imageBitmap == null) {
+    if (imageBitmap == null) {
+        val context = LocalContext.current
+        LaunchedEffect(packageName) {
             val loaded = withContext(Dispatchers.IO) {
                 try {
                     val drawable = context.packageManager.getApplicationIcon(packageName)
@@ -151,16 +170,17 @@ fun CachedAppIcon(
         }
     }
 
-    if (imageBitmap != null) {
+    val bmp = imageBitmap
+    if (bmp != null) {
         Image(
-            bitmap = imageBitmap!!,
+            bitmap = bmp,
             contentDescription = null,
-            modifier = modifier.clip(RoundedCornerShape(10.dp))
+            modifier = modifier.clip(AppIconShape)
         )
     } else {
         Box(
             modifier = modifier
-                .clip(RoundedCornerShape(10.dp))
+                .clip(AppIconShape)
                 .background(MaterialTheme.colorScheme.surfaceContainerHighest),
             contentAlignment = Alignment.Center
         ) {
@@ -182,14 +202,14 @@ fun ContactAvatar(
     photoUri: String?,
     modifier: Modifier = Modifier
 ) {
-    val context = LocalContext.current
     val colorScheme = MaterialTheme.colorScheme
     var bitmap by remember(photoUri) {
         mutableStateOf(if (photoUri != null) ContactAvatarCache.get(photoUri) else null)
     }
 
-    LaunchedEffect(photoUri) {
-        if (photoUri != null && bitmap == null) {
+    if (photoUri != null && bitmap == null) {
+        val context = LocalContext.current
+        LaunchedEffect(photoUri) {
             val loaded = withContext(Dispatchers.IO) {
                 try {
                     context.contentResolver.openInputStream(Uri.parse(photoUri))?.use { stream ->
@@ -206,15 +226,18 @@ fun ContactAvatar(
         }
     }
 
-    if (bitmap != null) {
+    val bmp = bitmap
+    if (bmp != null) {
         Image(
-            bitmap = bitmap!!,
+            bitmap = bmp,
             contentDescription = null,
             contentScale = ContentScale.Crop,
             modifier = modifier.clip(CircleShape)
         )
     } else {
-        val monogram = displayName.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "#"
+        val monogram = remember(displayName) {
+            displayName.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "#"
+        }
         Box(
             modifier = modifier
                 .clip(CircleShape)
@@ -239,24 +262,24 @@ fun SmsBubbleIcon(
     tint: Color,
     modifier: Modifier = Modifier
 ) {
+    val bubble = remember { Path() }
     Canvas(modifier = modifier) {
         val w = size.width
         val h = size.height
         val strokeW = w * 0.095f
-        val bubble = Path().apply {
-            moveTo(w * 0.22f, h * 0.16f)
-            lineTo(w * 0.78f, h * 0.16f)
-            quadraticTo(w * 0.90f, h * 0.16f, w * 0.90f, h * 0.28f)
-            lineTo(w * 0.90f, h * 0.62f)
-            quadraticTo(w * 0.90f, h * 0.74f, w * 0.78f, h * 0.74f)
-            lineTo(w * 0.40f, h * 0.74f)
-            lineTo(w * 0.16f, h * 0.88f)
-            lineTo(w * 0.20f, h * 0.72f)
-            quadraticTo(w * 0.10f, h * 0.70f, w * 0.10f, h * 0.60f)
-            lineTo(w * 0.10f, h * 0.28f)
-            quadraticTo(w * 0.10f, h * 0.16f, w * 0.22f, h * 0.16f)
-            close()
-        }
+        bubble.reset()
+        bubble.moveTo(w * 0.22f, h * 0.16f)
+        bubble.lineTo(w * 0.78f, h * 0.16f)
+        bubble.quadraticTo(w * 0.90f, h * 0.16f, w * 0.90f, h * 0.28f)
+        bubble.lineTo(w * 0.90f, h * 0.62f)
+        bubble.quadraticTo(w * 0.90f, h * 0.74f, w * 0.78f, h * 0.74f)
+        bubble.lineTo(w * 0.40f, h * 0.74f)
+        bubble.lineTo(w * 0.16f, h * 0.88f)
+        bubble.lineTo(w * 0.20f, h * 0.72f)
+        bubble.quadraticTo(w * 0.10f, h * 0.70f, w * 0.10f, h * 0.60f)
+        bubble.lineTo(w * 0.10f, h * 0.28f)
+        bubble.quadraticTo(w * 0.10f, h * 0.16f, w * 0.22f, h * 0.16f)
+        bubble.close()
         drawPath(
             path = bubble,
             color = tint,
@@ -393,25 +416,20 @@ fun HapticWaveIcon(
     }
 }
 
+private val CardShapeSingle = RoundedCornerShape(24.dp)
+private val CardShapeTop = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp, bottomStart = 8.dp, bottomEnd = 8.dp)
+private val CardShapeBottom = RoundedCornerShape(topStart = 8.dp, topEnd = 8.dp, bottomStart = 24.dp, bottomEnd = 24.dp)
+private val CardShapeMiddle = RoundedCornerShape(8.dp)
+
 /**
  * M3 Expressive grouped card shape: rounded outer corners, tighter inner corners.
  */
 fun groupedCardShape(index: Int, totalCount: Int): RoundedCornerShape {
     return when {
-        totalCount <= 1 -> RoundedCornerShape(24.dp)
-        index == 0 -> RoundedCornerShape(
-            topStart = 24.dp,
-            topEnd = 24.dp,
-            bottomStart = 8.dp,
-            bottomEnd = 8.dp
-        )
-        index == totalCount - 1 -> RoundedCornerShape(
-            topStart = 8.dp,
-            topEnd = 8.dp,
-            bottomStart = 24.dp,
-            bottomEnd = 24.dp
-        )
-        else -> RoundedCornerShape(8.dp)
+        totalCount <= 1 -> CardShapeSingle
+        index == 0 -> CardShapeTop
+        index == totalCount - 1 -> CardShapeBottom
+        else -> CardShapeMiddle
     }
 }
 
@@ -492,7 +510,7 @@ fun EmptyGesturePrompt(
 
         Text(
             text = if (isChinese) {
-                "全屏手写 · 上滑翻页 · 左滑退格"
+                "全屏手写 · 上滑滚动 · 左滑退格"
             } else {
                 "Write anywhere · Swipe up to scroll · Swipe left to delete"
             },
@@ -663,7 +681,7 @@ fun ScrollSessionBanner(
                 .clickable(onClick = onExitScrollSession)
         ) {
             Text(
-                text = if (isChinese) "列表浏览中 · 上下自由滑动 · 轻触恢复手写" else "Browsing list · Scroll freely · Tap to write",
+                text = if (isChinese) "滑动浏览中" else "Scrolling",
                 style = MaterialTheme.typography.labelMedium,
                 fontWeight = FontWeight.Medium,
                 color = colorScheme.onPrimaryContainer,
@@ -675,7 +693,8 @@ fun ScrollSessionBanner(
 
 /**
  * Right-edge draggable Material 3 pill Fast Scroller.
- * Visible whenever search results overflow the viewport.
+ * Reads listState.layoutInfo strictly inside DrawScope & pointer callbacks so normal
+ * list scrolling causes ZERO recompositions and stays silky smooth at 120Hz.
  */
 @Composable
 fun DraggableFastScroller(
@@ -689,7 +708,7 @@ fun DraggableFastScroller(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    val colorScheme = MaterialTheme.colorScheme
+    val primaryColor = MaterialTheme.colorScheme.primary
     val density = LocalDensity.current
     val view = LocalView.current
     val coroutineScope = rememberCoroutineScope()
@@ -698,10 +717,19 @@ fun DraggableFastScroller(
     var dragFraction by remember { mutableFloatStateOf(0f) }
 
     val currentTotalItems by rememberUpdatedState(totalItems)
+    val currentTrackHeightPx by rememberUpdatedState(trackHeightPx)
     val currentHaptics by rememberUpdatedState(hapticsEnabled)
     val currentHapticStrength by rememberUpdatedState(hapticStrength)
 
-    val thumbWidth by animateDpAsState(
+    val topMarginPx = with(density) { 12.dp.toPx() }
+    val navBarBottomPx = WindowInsets.navigationBars.getBottom(density)
+    val bottomReservePx = with(density) { 156.dp.toPx() } + navBarBottomPx
+    val minThumbHeightPx = with(density) { 44.dp.toPx() }
+    val endInsetPx = with(density) { 6.dp.toPx() }
+
+    val currentBottomReservePx by rememberUpdatedState(bottomReservePx)
+
+    val thumbWidthDp by animateDpAsState(
         targetValue = if (isDragging) 10.dp else 6.dp,
         animationSpec = tween(140),
         label = "fast_scroller_width"
@@ -713,89 +741,92 @@ fun DraggableFastScroller(
         exit = fadeOut(tween(220)),
         modifier = modifier
     ) {
-        val visibleItemsInfo = listState.layoutInfo.visibleItemsInfo
-        if (visibleItemsInfo.isNotEmpty()) {
+        fun computeMetrics(): Triple<Float, Float, Float> {
+            val visibleCount = listState.layoutInfo.visibleItemsInfo.size.coerceAtLeast(1).toFloat()
+            val effectiveTrack = (currentTrackHeightPx - topMarginPx - currentBottomReservePx).coerceAtLeast(120f)
+            val thumbH = (effectiveTrack * (visibleCount / currentTotalItems.coerceAtLeast(1)))
+                .coerceIn(minThumbHeightPx, effectiveTrack * 0.55f)
+            val usableSpan = (effectiveTrack - thumbH).coerceAtLeast(1f)
+            return Triple(thumbH, usableSpan, visibleCount)
+        }
+
+        Canvas(
+            modifier = Modifier
+                .fillMaxHeight()
+                .width(28.dp)
+                .pointerInput(Unit) {
+                    detectVerticalDragGestures(
+                        onDragStart = { startOffset ->
+                            isDragging = true
+                            onDragStateChange(true)
+                            HapticEngine.trigger(
+                                context = context,
+                                view = view,
+                                enabled = currentHaptics,
+                                strength = currentHapticStrength,
+                                cue = HapticCue.SCROLL_START
+                            )
+                            val (thumbH, usableSpan, _) = computeMetrics()
+                            val f = ((startOffset.y - topMarginPx - thumbH / 2f) / usableSpan).coerceIn(0f, 1f)
+                            dragFraction = f
+                            val target = (f * (currentTotalItems - 1).coerceAtLeast(0)).roundToInt()
+                            coroutineScope.launch { listState.scrollToItem(target) }
+                        },
+                        onDragEnd = {
+                            isDragging = false
+                            onDragStateChange(false)
+                        },
+                        onDragCancel = {
+                            isDragging = false
+                            onDragStateChange(false)
+                        },
+                        onVerticalDrag = { change, _ ->
+                            change.consume()
+                            val (thumbH, usableSpan, _) = computeMetrics()
+                            val f = ((change.position.y - topMarginPx - thumbH / 2f) / usableSpan).coerceIn(0f, 1f)
+                            dragFraction = f
+                            val target = (f * (currentTotalItems - 1).coerceAtLeast(0)).roundToInt()
+                            coroutineScope.launch { listState.scrollToItem(target) }
+                        }
+                    )
+                }
+        ) {
+            val visibleItemsInfo = listState.layoutInfo.visibleItemsInfo
+            if (visibleItemsInfo.isEmpty() || currentTotalItems <= 0) return@Canvas
+
             val visibleCount = visibleItemsInfo.size.toFloat()
-            val maxScrollableIndex = (totalItems - visibleCount).coerceAtLeast(1f)
+            val maxScrollableIndex = (currentTotalItems - visibleCount).coerceAtLeast(1f)
             val firstItemInfo = visibleItemsInfo.first()
             val exactScrollIndex = firstItemInfo.index.toFloat() +
                 (abs(firstItemInfo.offset).toFloat() / firstItemInfo.size.coerceAtLeast(1))
 
-            val topMarginPx = with(density) { 12.dp.toPx() }
-            val navBarBottomPx = WindowInsets.navigationBars.getBottom(density)
-            val bottomReservePx = with(density) { 156.dp.toPx() } + navBarBottomPx
-            val effectiveTrackPx = (trackHeightPx - topMarginPx - bottomReservePx).coerceAtLeast(120f)
-            val thumbHeightPx = (effectiveTrackPx * (visibleCount / totalItems.coerceAtLeast(1)))
-                .coerceIn(with(density) { 44.dp.toPx() }, effectiveTrackPx * 0.55f)
-            val usableSpanPx = (effectiveTrackPx - thumbHeightPx).coerceAtLeast(1f)
+            val effectiveTrack = (size.height - topMarginPx - currentBottomReservePx).coerceAtLeast(120f)
+            val thumbH = (effectiveTrack * (visibleCount / currentTotalItems.coerceAtLeast(1)))
+                .coerceIn(minThumbHeightPx, effectiveTrack * 0.55f)
+            val usableSpan = (effectiveTrack - thumbH).coerceAtLeast(1f)
 
-            val scrollFraction = if (isDragging) {
+            val fraction = if (isDragging) {
                 dragFraction
             } else {
                 (exactScrollIndex / maxScrollableIndex).coerceIn(0f, 1f)
             }
-            val thumbOffsetPx = topMarginPx + usableSpanPx * scrollFraction
+            val thumbTopY = topMarginPx + usableSpan * fraction
+            val thumbW = thumbWidthDp.toPx()
+            val thumbLeftX = size.width - endInsetPx - thumbW
+            val radius = thumbW / 2f
 
-            val currentTopMarginPx by rememberUpdatedState(topMarginPx)
-            val currentThumbHeightPx by rememberUpdatedState(thumbHeightPx)
-            val currentUsableSpanPx by rememberUpdatedState(usableSpanPx)
-
-            Box(
-                modifier = Modifier
-                    .fillMaxHeight()
-                    .width(28.dp)
-                    .pointerInput(Unit) {
-                        detectVerticalDragGestures(
-                            onDragStart = { startOffset ->
-                                isDragging = true
-                                onDragStateChange(true)
-                                HapticEngine.trigger(
-                                    context = context,
-                                    view = view,
-                                    enabled = currentHaptics,
-                                    strength = currentHapticStrength,
-                                    cue = HapticCue.SCROLL_START
-                                )
-                                val f = ((startOffset.y - currentTopMarginPx - currentThumbHeightPx / 2f) / currentUsableSpanPx)
-                                    .coerceIn(0f, 1f)
-                                dragFraction = f
-                                val target = (f * (currentTotalItems - 1).coerceAtLeast(0)).roundToInt()
-                                coroutineScope.launch { listState.scrollToItem(target) }
-                            },
-                            onDragEnd = {
-                                isDragging = false
-                                onDragStateChange(false)
-                            },
-                            onDragCancel = {
-                                isDragging = false
-                                onDragStateChange(false)
-                            },
-                            onVerticalDrag = { change, _ ->
-                                change.consume()
-                                val f = ((change.position.y - currentTopMarginPx - currentThumbHeightPx / 2f) / currentUsableSpanPx)
-                                    .coerceIn(0f, 1f)
-                                dragFraction = f
-                                val target = (f * (currentTotalItems - 1).coerceAtLeast(0)).roundToInt()
-                                coroutineScope.launch { listState.scrollToItem(target) }
-                            }
-                        )
-                    }
-            ) {
-                // Visual pill thumb aligned cleanly to right edge
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(end = 6.dp)
-                        .offset(y = with(density) { thumbOffsetPx.toDp() })
-                        .width(thumbWidth)
-                        .height(with(density) { thumbHeightPx.toDp() })
-                        .clip(CircleShape)
-                        .background(
-                            if (isDragging) colorScheme.primary
-                            else colorScheme.primary.copy(alpha = if (listState.isScrollInProgress) 0.72f else 0.36f)
-                        )
-                )
+            val thumbColor = when {
+                isDragging -> primaryColor
+                listState.isScrollInProgress -> primaryColor.copy(alpha = 0.72f)
+                else -> primaryColor.copy(alpha = 0.36f)
             }
+
+            drawRoundRect(
+                color = thumbColor,
+                topLeft = Offset(thumbLeftX, thumbTopY),
+                size = Size(thumbW, thumbH),
+                cornerRadius = CornerRadius(radius, radius)
+            )
         }
     }
 }
@@ -930,7 +961,7 @@ fun GestureGuideBottomSheet(
             val tips = if (isChinese) {
                 listOf(
                     "全屏自由手写" to "屏幕任意位置均可直接手写字母、数字或中文拼音首字母，多笔画会自动合并识别。",
-                    "垂直上滑翻页（1.2秒自由浏览）" to "结果超出一屏时，在屏幕任意位置垂直向上滑即刻切换流畅滚动；停稳后 1.2 秒内上下往返自由翻页，也可拖动右侧快速滑块直达任意位置。",
+                    "垂直上滑滚动（1.2秒自由浏览）" to "结果超出一屏时，在屏幕任意位置垂直向上滑即刻切换流畅滚动；停稳后 1.2 秒内上下往返自由滚动，也可拖动右侧快速滑块直达任意位置。",
                     "单笔向左平划退格" to "水平向左滑过屏幕可删除最后一个字符；也可直接点击底部胶囊左侧的退格键。",
                     "候选字符一键纠错" to "遇到 f/t、d/o 等易混淆字母识别偏差时，点击搜索框上方的候选气泡即可直接替换末位。"
                 )

@@ -12,10 +12,26 @@
 #   public *;
 #}
 
-# Uncomment this to preserve the line number information for
-# debugging stack traces.
-#-keepattributes SourceFile,LineNumberTable
+# Keep pinyin4j classes and resource helpers (loads pinyindb/*.txt via Class.getResourceAsStream)
+-keep class net.sourceforge.pinyin4j.** { *; }
+-keep class com.hp.hpl.sparta.** { *; }
+-dontwarn com.hp.hpl.sparta.**
+-dontwarn net.sourceforge.pinyin4j.**
 
-# If you keep the line number information, uncomment this to
-# hide the original source file name.
-#-renamesourcefileattribute SourceFile
+# R8 Full Mode: preserve no-arg constructors for Firebase/ML Kit ComponentRegistrars & AndroidX Initializers
+-keep class * implements com.google.firebase.components.ComponentRegistrar {
+    public <init>();
+    *;
+}
+-keep class * implements androidx.startup.Initializer {
+    public <init>();
+}
+-keep class * extends androidx.work.ListenableWorker {
+    public <init>(android.content.Context, androidx.work.WorkerParameters);
+}
+
+# Preserve ML Kit Digital Ink classes, JNI callbacks (libdigitalink.so), and Gson manifest models
+-keepattributes Signature,InnerClasses,EnclosingMethod,RuntimeVisibleAnnotations
+-keep class com.google.mlkit.** { *; }
+-keep class com.google.gson.** { *; }
+-dontwarn com.google.mlkit.**

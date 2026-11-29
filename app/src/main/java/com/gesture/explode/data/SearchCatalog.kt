@@ -9,6 +9,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.provider.ContactsContract
 import android.provider.Settings
+import androidx.compose.runtime.Immutable
 import androidx.core.content.ContextCompat
 import net.sourceforge.pinyin4j.PinyinHelper
 import java.util.Locale
@@ -24,6 +25,7 @@ enum class DeviceBrand(val displayNameZh: String, val displayNameEn: String) {
     PIXEL_AOSP("Android 原生", "Stock Android")
 }
 
+@Immutable
 data class SearchItem(
     val title: String,
     val subtitle: String,

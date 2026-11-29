@@ -41,10 +41,12 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.MutatePriority
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -52,10 +54,12 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -135,7 +139,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
-import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -150,6 +153,7 @@ import com.gesture.explode.data.detectDeviceBrand
 import com.gesture.explode.data.getContacts
 import com.gesture.explode.data.getInstalledApps
 import com.gesture.explode.data.getSystemSettingsItems
+import com.gesture.explode.ui.components.AppIconCache
 import com.gesture.explode.ui.components.AppsGridIcon
 import com.gesture.explode.ui.components.BackspaceIcon
 import com.gesture.explode.ui.components.CachedAppIcon
@@ -179,27 +183,43 @@ import com.google.mlkit.vision.digitalink.recognition.DigitalInkRecognitionModel
 import com.google.mlkit.vision.digitalink.recognition.DigitalInkRecognizerOptions
 import com.google.mlkit.vision.digitalink.recognition.Ink
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.Locale
 import kotlin.math.abs
-import kotlin.math.acos
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 
-// --- 【升级为 97：拨号弹窗等宽双按钮（左拨打右取消）+ 自动识别图标包并支持独立开关（默认关闭）】 ---
-const val BUILD_VERSION = 97
+// --- 【v1.8 正式版 (Build 104)：120Hz 高刷与零重组滚动优化 + 连续数字自动识别 + 底部防误触区 + 顶栏回顶】 ---
+const val BUILD_VERSION = 104
 
 private enum class GestureCaptureMode { UNDECIDED, WRITING, SCROLLING }
+
+/**
+ * Non-UI mutable runtime references held outside Compose snapshot state so touch/scroll/timer
+ * updates never trigger root recompositions.
+ */
+private class GestureRuntimeRefs {
+    var isFastScrollerDragging: Boolean = false
+    var scrollSessionTimeoutJob: Job? = null
+    var flingJob: Job? = null
+    var recognizeJob: Job? = null
+    var inkBuilder: Ink.Builder = Ink.builder()
+    var strokeBuilder: Ink.Stroke.Builder? = null
+}
 
 private val CONFUSABLE_PAIRS: Map<String, List<String>> = mapOf(
     "t" to listOf("f", "l", "7"),
     "f" to listOf("t", "e", "p"),
     "d" to listOf("o", "a", "b"),
     "o" to listOf("d", "0", "q", "c"),
+    "0" to listOf("o", "d"),
     "c" to listOf("e", "o", "g"),
     "v" to listOf("u", "y"),
     "u" to listOf("v", "n"),
@@ -207,9 +227,17 @@ private val CONFUSABLE_PAIRS: Map<String, List<String>> = mapOf(
     "m" to listOf("n", "w"),
     "w" to listOf("m", "v"),
     "z" to listOf("2", "s"),
+    "2" to listOf("z"),
     "l" to listOf("1", "i", "t"),
+    "1" to listOf("l", "i"),
     "i" to listOf("l", "j", "1"),
-    "s" to listOf("5", "z")
+    "s" to listOf("5", "z"),
+    "5" to listOf("s"),
+    "q" to listOf("9", "g"),
+    "g" to listOf("9", "q", "8"),
+    "9" to listOf("q", "g"),
+    "8" to listOf("b", "g"),
+    "b" to listOf("8", "6")
 )
 
 private fun buildSmoothPath(points: List<Offset>): Path {
@@ -230,51 +258,69 @@ private fun buildSmoothPath(points: List<Offset>): Path {
 }
 
 /**
- * Estimates whether a single stroke is already a complete curved/looped character
- * (like a, b, c, d, e, g, m, n, o, p, q, s, u, v, w, y, z, 2, 3, 5, 6, 8, 9, 0)
- * versus a straight/hook stem that may expect a second stroke (like t, f, x, k, i, H, E).
+ * Retroactively corrects digit-lookalike prefixes (e.g. "l" + "3" -> "13", "o" + "1" -> "01")
+ * when the user is clearly typing a sequence of digits for a phone number or numeric code.
  */
-private fun isLikelyCompleteSingleStroke(points: List<Offset>, density: Density): Boolean {
-    if (points.size < 6) return false
-    val minLengthPx = with(density) { 46.dp.toPx() }
-    val sampleStepPx = with(density) { 6.dp.toPx() }
-
-    var pathLength = 0f
-    for (i in 1 until points.size) {
-        pathLength += hypot(points[i].x - points[i - 1].x, points[i].y - points[i - 1].y)
+private fun tryPromotePrefixToDigits(
+    prefix: String,
+    newDigit: String,
+    allItems: List<SearchItem>
+): String {
+    if (prefix.isEmpty() || newDigit.length != 1 || !newDigit[0].isDigit()) {
+        return prefix + newDigit
     }
-    if (pathLength < minLengthPx) return false
+    if (prefix.all { it.isDigit() }) {
+        return prefix + newDigit
+    }
+    // Only promote short lookalike prefixes when the literal string doesn't match any title/alias.
+    if (prefix.length <= 2 && !matchesTitleOrAlias(allItems, prefix + newDigit)) {
+        // 1. Strict digit lookalikes (l/i -> 1, z -> 2, o -> 0): safe to promote immediately
+        //    e.g. "l" + "3" -> "13", "ll" + "0" -> "110", "o" + "1" -> "01".
+        val strictBuilder = StringBuilder()
+        var allStrict = true
+        for (c in prefix) {
+            when (c.lowercaseChar()) {
+                in '0'..'9' -> strictBuilder.append(c)
+                'l', 'i' -> strictBuilder.append('1')
+                'z' -> strictBuilder.append('2')
+                'o' -> strictBuilder.append('0')
+                else -> {
+                    allStrict = false
+                    break
+                }
+            }
+        }
+        if (allStrict) {
+            return strictBuilder.append(newDigit).toString()
+        }
 
-    val chordLength = hypot(points.last().x - points.first().x, points.last().y - points.first().y)
-    val tortuosity = pathLength / chordLength.coerceAtLeast(1f)
-
-    // Subsample by distance so micro finger jitter does not inflate turn angles
-    val sampled = mutableListOf(points.first())
-    var lastAdded = points.first()
-    for (i in 1 until points.size) {
-        val pt = points[i]
-        if (hypot(pt.x - lastAdded.x, pt.y - lastAdded.y) >= sampleStepPx) {
-            sampled.add(pt)
-            lastAdded = pt
+        // 2. Broader lookalikes (s -> 5, b -> 8, q/g -> 9) for 3rd-character phone recovery
+        //    e.g. "lq" + "9" -> "199", "ls" + "8" -> "158" when it matches a phone number or numeric title.
+        val broadBuilder = StringBuilder()
+        var allBroad = true
+        for (c in prefix) {
+            when (c.lowercaseChar()) {
+                in '0'..'9' -> broadBuilder.append(c)
+                'l', 'i' -> broadBuilder.append('1')
+                'z' -> broadBuilder.append('2')
+                'o' -> broadBuilder.append('0')
+                's' -> broadBuilder.append('5')
+                'b' -> broadBuilder.append('8')
+                'q', 'g' -> broadBuilder.append('9')
+                else -> {
+                    allBroad = false
+                    break
+                }
+            }
+        }
+        if (allBroad) {
+            val candidateDigits = broadBuilder.append(newDigit).toString()
+            if (matchesPhoneNumber(allItems, candidateDigits) || matchesTitleOrAlias(allItems, candidateDigits)) {
+                return candidateDigits
+            }
         }
     }
-    if (sampled.last() != points.last()) sampled.add(points.last())
-
-    var totalTurnRad = 0f
-    for (i in 1 until sampled.size - 1) {
-        val v1x = sampled[i].x - sampled[i - 1].x
-        val v1y = sampled[i].y - sampled[i - 1].y
-        val v2x = sampled[i + 1].x - sampled[i].x
-        val v2y = sampled[i + 1].y - sampled[i].y
-        val len1 = hypot(v1x, v1y)
-        val len2 = hypot(v2x, v2y)
-        if (len1 > 1f && len2 > 1f) {
-            val cosTheta = ((v1x * v2x + v1y * v2y) / (len1 * len2)).coerceIn(-1f, 1f)
-            totalTurnRad += acos(cosTheta)
-        }
-    }
-
-    return totalTurnRad > 2.35f || tortuosity > 1.45f
+    return prefix + newDigit
 }
 
 private fun View.triggerHaptic(enabled: Boolean, feedbackConstant: Int, strength: Float) {
@@ -340,20 +386,44 @@ private fun startsWithWordBoundaryFuzzy(text: String, query: String): Boolean {
     return next == ' ' || next == '(' || next == '-' || next == '（'
 }
 
-private fun matchesAnyItem(items: List<SearchItem>, testQuery: String): Boolean {
+/**
+ * Phone-number matching is only enabled when the query genuinely looks like a phone number:
+ * - all real digits with length >= 2 (e.g. "13", "138", "8866"), OR
+ * - length >= 3 composed exclusively of digits and handwritten digit-lookalikes ('l','i','z','o').
+ * This prevents short letter queries like "lq" or "l" from being hijacked by phone numbers ("19", "1...").
+ */
+private fun isPhoneQueryEligible(query: String): Boolean {
+    if (query.length < 2) return false
+    if (query.all { it.isDigit() }) return true
+    if (query.length >= 3 && query.all { it.isDigit() || it == 'l' || it == 'i' || it == 'z' || it == 'o' }) {
+        return true
+    }
+    return false
+}
+
+private fun matchesTitleOrAlias(items: List<SearchItem>, testQuery: String): Boolean {
     val q = testQuery.lowercase(Locale.getDefault())
     val allowPrefixAlias = q.length >= 2
     return items.any { item ->
         val t = item.title.lowercase(Locale.getDefault())
         val i = item.initials
-        val sub = item.subtitle.lowercase(Locale.getDefault())
         val aliasHit = item.aliases.any { a ->
             if (allowPrefixAlias) startsWithFuzzy(a, q) else equalsFuzzy(a, q)
         }
-
-        aliasHit || indexOfFuzzy(t, q) != -1 || indexOfFuzzy(i, q) != -1 ||
-            (item.type == SearchItemType.CONTACT && indexOfFuzzy(sub, q) != -1)
+        aliasHit || indexOfFuzzy(t, q) != -1 || indexOfFuzzy(i, q) != -1
     }
+}
+
+private fun matchesPhoneNumber(items: List<SearchItem>, testQuery: String): Boolean {
+    val q = testQuery.lowercase(Locale.getDefault())
+    if (!isPhoneQueryEligible(q)) return false
+    return items.any { item ->
+        item.type == SearchItemType.CONTACT && indexOfFuzzy(item.subtitle.lowercase(Locale.getDefault()), q) != -1
+    }
+}
+
+private fun matchesAnyItem(items: List<SearchItem>, testQuery: String): Boolean {
+    return matchesTitleOrAlias(items, testQuery) || matchesPhoneNumber(items, testQuery)
 }
 
 @Composable
@@ -464,6 +534,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        requestHighRefreshRate()
         setContent {
             val context = LocalContext.current
             val prefs = remember { context.getSharedPreferences("gesture_prefs", Context.MODE_PRIVATE) }
@@ -516,6 +587,32 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+
+    override fun onResume() {
+        super.onResume()
+        requestHighRefreshRate()
+    }
+
+    private fun requestHighRefreshRate() {
+        window?.decorView?.post {
+            try {
+                val currentDisplay = display ?: return@post
+                val activeMode = currentDisplay.mode
+                val bestMode = currentDisplay.supportedModes
+                    .filter {
+                        it.physicalWidth == activeMode.physicalWidth &&
+                            it.physicalHeight == activeMode.physicalHeight
+                    }
+                    .maxByOrNull { it.refreshRate }
+                if (bestMode != null && bestMode.modeId != activeMode.modeId) {
+                    window.attributes = window.attributes.apply {
+                        preferredDisplayModeId = bestMode.modeId
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+        }
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalComposeUiApi::class)
@@ -548,18 +645,13 @@ fun GestureSearchApp(
 
     // Scroll session state: stays active during scroll + 1.2s after settling for bidirectional browsing
     var isInScrollSession by remember { mutableStateOf(false) }
-    var isFastScrollerDragging by remember { mutableStateOf(false) }
-    var scrollSessionTimeoutJob by remember { mutableStateOf<Job?>(null) }
-    var flingJob by remember { mutableStateOf<Job?>(null) }
+    val refs = remember { GestureRuntimeRefs() }
 
     val paths = remember { mutableStateListOf<Path>() }
     val fadingPaths = remember { mutableStateListOf<Path>() }
     val fadingAlpha = remember { Animatable(0f) }
     val commitProgress = remember { Animatable(0f) }
     val currentPath = remember { mutableStateListOf<Offset>() }
-    var inkBuilder by remember { mutableStateOf(Ink.builder()) }
-    var strokeBuilder: Ink.Stroke.Builder? by remember { mutableStateOf(null) }
-    var recognizeJob by remember { mutableStateOf<Job?>(null) }
 
     val deviceBrand = remember { detectDeviceBrand() }
     val isChinese = Locale.getDefault().language == "zh"
@@ -569,13 +661,12 @@ fun GestureSearchApp(
     var searchSettingsEnabled by remember { mutableStateOf(prefs.getBoolean("search_settings", true)) }
     var searchIconPacksEnabled by remember { mutableStateOf(prefs.getBoolean("search_icon_packs", false)) }
     var writingSpeedDelay by remember { mutableLongStateOf(prefs.getLong("writing_delay", 500L)) }
-    var smartSingleStrokeBoost by remember { mutableStateOf(prefs.getBoolean("smart_single_stroke_boost", true)) }
 
     LaunchedEffect(searchQuery) {
         listState.scrollToItem(0)
         isInScrollSession = false
-        scrollSessionTimeoutJob?.cancel()
-        flingJob?.cancel()
+        refs.scrollSessionTimeoutJob?.cancel()
+        refs.flingJob?.cancel()
     }
 
     DisposableEffect(lifecycleOwner) {
@@ -585,13 +676,13 @@ fun GestureSearchApp(
                 lastCandidates = emptyList()
                 pendingCallContact = null
                 isInScrollSession = false
-                scrollSessionTimeoutJob?.cancel()
-                flingJob?.cancel()
+                refs.scrollSessionTimeoutJob?.cancel()
+                refs.flingJob?.cancel()
                 paths.clear()
                 fadingPaths.clear()
                 currentPath.clear()
-                inkBuilder = Ink.builder()
-                recognizeJob?.cancel()
+                refs.inkBuilder = Ink.builder()
+                refs.recognizeJob?.cancel()
                 coroutineScope.launch {
                     commitProgress.snapTo(0f)
                     fadingAlpha.snapTo(0f)
@@ -622,9 +713,22 @@ fun GestureSearchApp(
     var allSystemSettings by remember { mutableStateOf<List<SearchItem>>(emptyList()) }
 
     LaunchedEffect(isChinese, deviceBrand) {
-        withContext(Dispatchers.IO) {
-            allApps = getInstalledApps(context)
-            allSystemSettings = getSystemSettingsItems(context, isChinese, deviceBrand)
+        val (loadedApps, loadedSettings) = withContext(Dispatchers.IO) {
+            Pair(
+                getInstalledApps(context),
+                getSystemSettingsItems(context, isChinese, deviceBrand)
+            )
+        }
+        allApps = loadedApps
+        allSystemSettings = loadedSettings
+        // Warm app icon cache quietly in background so fast 120Hz scrolling hits RAM cache
+        launch(Dispatchers.IO) {
+            AppIconCache.preload(
+                context = context,
+                packageNames = loadedApps
+                    .filter { it.type == SearchItemType.APP }
+                    .map { it.launchData }
+            )
         }
     }
 
@@ -662,6 +766,7 @@ fun GestureSearchApp(
         if (searchQuery.isEmpty()) return@remember allItems
         val q = searchQuery.lowercase(Locale.getDefault())
         val allowPrefixAlias = q.length >= 2
+        val allowPhoneSearch = isPhoneQueryEligible(q)
 
         allItems.mapNotNull { item ->
             val t = item.title.lowercase(Locale.getDefault())
@@ -678,8 +783,8 @@ fun GestureSearchApp(
             val aliasExactFallback = item.aliases.any { equalsFuzzy(it, q) }
             val aliasPrefixFallback = allowPrefixAlias && item.aliases.any { startsWithFuzzy(it, q) }
 
-            val subIdxPrimary = if (item.type == SearchItemType.CONTACT) sub.indexOf(q) else -1
-            val subIdxFallback = if (item.type == SearchItemType.CONTACT) indexOfFuzzy(sub, q) else -1
+            val subIdxPrimary = if (allowPhoneSearch && item.type == SearchItemType.CONTACT) sub.indexOf(q) else -1
+            val subIdxFallback = if (allowPhoneSearch && item.type == SearchItemType.CONTACT) indexOfFuzzy(sub, q) else -1
 
             val isMatchPrimary = tIdxPrimary != -1 || iIdxPrimary != -1 || aliasExactPrimary || aliasPrefixPrimary
             val isMatchFallback = tIdxFallback != -1 || iIdxFallback != -1 || aliasExactFallback || aliasPrefixFallback
@@ -762,25 +867,24 @@ fun GestureSearchApp(
     val currentHapticsEnabled by rememberUpdatedState(hapticsEnabled)
     val currentHapticStrength by rememberUpdatedState(hapticStrength)
     val currentWritingDelay by rememberUpdatedState(writingSpeedDelay)
-    val currentSmartBoost by rememberUpdatedState(smartSingleStrokeBoost)
     val currentFilteredItems by rememberUpdatedState(filteredItems)
     val currentAllItems by rememberUpdatedState(allItems)
     val currentQuery by rememberUpdatedState(searchQuery)
     val currentInScrollSession by rememberUpdatedState(isInScrollSession)
 
     val scheduleScrollSessionTimeout: () -> Unit = {
-        scrollSessionTimeoutJob?.cancel()
-        scrollSessionTimeoutJob = coroutineScope.launch {
+        refs.scrollSessionTimeoutJob?.cancel()
+        refs.scrollSessionTimeoutJob = coroutineScope.launch {
             delay(1200L)
-            if (!isFastScrollerDragging) {
+            if (!refs.isFastScrollerDragging) {
                 isInScrollSession = false
             }
         }
     }
 
     val scheduleRecognition: (Long) -> Unit = { delayMs ->
-        recognizeJob?.cancel()
-        recognizeJob = coroutineScope.launch {
+        refs.recognizeJob?.cancel()
+        refs.recognizeJob = coroutineScope.launch {
             commitProgress.snapTo(0f)
             commitProgress.animateTo(
                 targetValue = 1f,
@@ -791,8 +895,8 @@ fun GestureSearchApp(
             )
             commitProgress.snapTo(0f)
 
-            val finalInk = inkBuilder.build()
-            inkBuilder = Ink.builder()
+            val finalInk = refs.inkBuilder.build()
+            refs.inkBuilder = Ink.builder()
 
             // Move strokes to fade-out layer so user can start next letter immediately
             val snapshotPaths = paths.toList()
@@ -812,43 +916,140 @@ fun GestureSearchApp(
 
             if (finalInk.strokes.isNotEmpty()) {
                 recognizer.recognize(finalInk).addOnSuccessListener { result ->
-                    val candidates = result.candidates.take(10).mapNotNull {
+                    val rawCandidates = result.candidates.take(10).mapNotNull {
                         val tStr = it.text.trim()
                         if (tStr.isNotEmpty() && tStr.first().isLetterOrDigit()) {
-                            var ch = tStr.first().toString().lowercase(Locale.getDefault())
-                            if (ch == "2") ch = "z"
-                            if (ch == "1") ch = "l"
-                            ch
+                            tStr.first().toString().lowercase(Locale.getDefault())
                         } else {
                             null
                         }
                     }.distinct()
 
-                    if (candidates.isNotEmpty()) {
+                    if (rawCandidates.isNotEmpty()) {
                         val baseQuery = currentQuery
                         val itemsForCheck = currentFilteredItems
-                        var bestChar: String? = null
-                        for (ch in candidates) {
-                            if (matchesAnyItem(itemsForCheck, baseQuery + ch)) {
-                                bestChar = ch
-                                break
+                        val allItemsSnapshot = currentAllItems
+                        val isPureDigitPrefix = baseQuery.isNotEmpty() && baseQuery.all { it.isDigit() }
+
+                        val chosen: String
+                        val newQuery: String
+                        val alternatePool: List<String>
+
+                        if (isPureDigitPrefix) {
+                            // Continuous digit mode (e.g. after "13" or "4"): keep raw digits first
+                            // (do not convert 1->l, 2->z) and fall back to lookalike mappings only after
+                            // actual ML Kit digit candidates so "138" never becomes "13g" or "139".
+                            val rawDigits = rawCandidates.filter { it.length == 1 && it[0].isDigit() }
+                            val mappedDigits = rawCandidates.mapNotNull { ch ->
+                                when (ch) {
+                                    "l", "i" -> "1"
+                                    "z" -> "2"
+                                    "o" -> "0"
+                                    "s" -> "5"
+                                    "b" -> "8"
+                                    "q", "g" -> "9"
+                                    else -> null
+                                }
                             }
+                            val digitCandidates = (rawDigits + mappedDigits).distinct()
+
+                            val topDigits = digitCandidates.take(4)
+                            chosen = topDigits.firstOrNull { d ->
+                                matchesPhoneNumber(allItemsSnapshot, baseQuery + d) ||
+                                    matchesTitleOrAlias(allItemsSnapshot, baseQuery + d)
+                            } ?: topDigits.firstOrNull() ?: rawCandidates.first()
+
+                            newQuery = baseQuery + chosen
+                            alternatePool = (
+                                digitCandidates.filter { it != chosen } +
+                                    rawCandidates.filter { it != chosen } +
+                                    CONFUSABLE_PAIRS[chosen].orEmpty()
+                                ).distinct().filter { it != chosen }
+                        } else {
+                            // Normal name-first mode: map isolated 1->l and 2->z for letter/Pinyin initials,
+                            // while respecting unmistakable rank-0 digits (3,4,5,6,7,8) and auto-promoting
+                            // digit sequences (like "l" + "3" -> "13", "lq" + "9" -> "199").
+                            val letterBiased = rawCandidates.map { ch ->
+                                when (ch) {
+                                    "2" -> "z"
+                                    "1" -> "l"
+                                    else -> ch
+                                }
+                            }.distinct()
+
+                            val firstRaw = rawCandidates.first()
+                            val isStrongRank0Digit = firstRaw in setOf("3", "4", "7", "8") ||
+                                (firstRaw in setOf("5", "6") && (
+                                    baseQuery.isEmpty() ||
+                                        matchesPhoneNumber(
+                                            allItemsSnapshot,
+                                            tryPromotePrefixToDigits(baseQuery, firstRaw, allItemsSnapshot)
+                                        )
+                                    ))
+
+                            val topFour = letterBiased.take(4)
+                            val topRawDigit = rawCandidates.take(2).firstOrNull { it[0].isDigit() }
+
+                            val bestLetterHit = if (isStrongRank0Digit) {
+                                null
+                            } else {
+                                topFour.firstOrNull { ch ->
+                                    ch[0].isLetter() && matchesTitleOrAlias(itemsForCheck, baseQuery + ch)
+                                }
+                            }
+
+                            val promotedFromDigit = if (bestLetterHit == null && topRawDigit != null) {
+                                val promoted = tryPromotePrefixToDigits(baseQuery, topRawDigit, allItemsSnapshot)
+                                if (promoted != baseQuery + topRawDigit) promoted else null
+                            } else {
+                                null
+                            }
+
+                            when {
+                                isStrongRank0Digit -> {
+                                    chosen = firstRaw
+                                    newQuery = tryPromotePrefixToDigits(baseQuery, chosen, allItemsSnapshot)
+                                }
+                                bestLetterHit != null -> {
+                                    chosen = bestLetterHit
+                                    newQuery = baseQuery + chosen
+                                }
+                                promotedFromDigit != null -> {
+                                    // Retroactively promoted e.g. "l" + "3" -> "13" or "lq" + "9" -> "199"
+                                    chosen = topRawDigit!!
+                                    newQuery = promotedFromDigit
+                                }
+                                else -> {
+                                    val titleHit = letterBiased.firstOrNull { ch ->
+                                        matchesTitleOrAlias(itemsForCheck, baseQuery + ch)
+                                    }
+                                    chosen = titleHit ?: letterBiased.first()
+                                    newQuery = tryPromotePrefixToDigits(baseQuery, chosen, allItemsSnapshot)
+                                }
+                            }
+
+                            alternatePool = (
+                                letterBiased.filter { it != chosen } +
+                                    rawCandidates.filter { it != chosen } +
+                                    CONFUSABLE_PAIRS[chosen].orEmpty()
+                                ).distinct().filter { it != chosen }
                         }
-                        val chosen = bestChar ?: candidates.first()
 
-                        // Build smart alternates for 1-tap correction (especially f/t, d/o)
-                        val rawAlternates = (
-                            candidates.filter { it != chosen } +
-                                CONFUSABLE_PAIRS[chosen].orEmpty()
-                            ).distinct().filter { it != chosen }
-
-                        val sortedAlternates = rawAlternates
+                        val newPrefixForAlts = newQuery.dropLast(1)
+                        val sortedAlternates = alternatePool
                             .sortedByDescending { alt ->
-                                if (matchesAnyItem(itemsForCheck, baseQuery + alt)) 1 else 0
+                                val test = newPrefixForAlts + alt
+                                when {
+                                    newQuery.all { it.isDigit() } && alt[0].isDigit() && matchesPhoneNumber(allItemsSnapshot, test) -> 4
+                                    alt[0].isLetter() && matchesTitleOrAlias(allItemsSnapshot, test) -> 3
+                                    matchesTitleOrAlias(allItemsSnapshot, test) -> 2
+                                    matchesPhoneNumber(allItemsSnapshot, test) -> 1
+                                    else -> 0
+                                }
                             }
                             .take(4)
 
-                        searchQuery = baseQuery + chosen
+                        searchQuery = newQuery
                         lastCandidates = sortedAlternates
                         view.triggerHaptic(currentHapticsEnabled, HapticFeedbackConstants.CONFIRM, currentHapticStrength)
                     }
@@ -980,11 +1181,6 @@ fun GestureSearchApp(
                     prefs.edit { putLong("writing_delay", it) }
                     view.triggerHaptic(currentHapticsEnabled, HapticFeedbackConstants.CLOCK_TICK, currentHapticStrength)
                 },
-                smartSingleStrokeBoost = smartSingleStrokeBoost,
-                onSmartSingleStrokeBoostChange = {
-                    smartSingleStrokeBoost = it
-                    prefs.edit { putBoolean("smart_single_stroke_boost", it) }
-                },
                 themeMode = themeMode,
                 onThemeModeChange = {
                     onThemeModeChange(it)
@@ -1019,11 +1215,26 @@ fun GestureSearchApp(
                     .fillMaxSize()
                     .background(colorScheme.surface)
             ) {
-                // Top Header Bar
+                // Top Header Bar (tap non-button area to smoothly scroll back to top)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .statusBarsPadding()
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null
+                        ) {
+                            if (currentQuery.isNotEmpty() &&
+                                (listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 0)
+                            ) {
+                                refs.flingJob?.cancel()
+                                refs.scrollSessionTimeoutJob?.cancel()
+                                view.triggerHaptic(currentHapticsEnabled, HapticFeedbackConstants.CLOCK_TICK, currentHapticStrength)
+                                refs.flingJob = coroutineScope.launch {
+                                    listState.animateScrollToItem(0)
+                                }
+                            }
+                        }
                         .padding(start = 18.dp, end = 8.dp, top = 10.dp, bottom = 8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -1064,8 +1275,11 @@ fun GestureSearchApp(
                 ) {
                     val containerWidthPx = with(density) { maxWidth.toPx() }
                     val trackHeightPx = with(density) { maxHeight.toPx() }
-                    val cardEndPaddingDp = if (isListScrollable) 24.dp else 16.dp
+                    val cardEndPaddingDp = 18.dp
                     val cardEndPaddingPx = with(density) { cardEndPaddingDp.toPx() }
+                    val navBarBottomPx = WindowInsets.navigationBars.getBottom(density)
+                    val bottomExclusionHeightPx = navBarBottomPx + with(density) { 48.dp.toPx() }
+                    val currentBottomExclusionY by rememberUpdatedState(trackHeightPx - bottomExclusionHeightPx)
                     val currentContainerWidthPx by rememberUpdatedState(containerWidthPx)
                     val currentCardEndPaddingPx by rememberUpdatedState(cardEndPaddingPx)
 
@@ -1083,6 +1297,7 @@ fun GestureSearchApp(
                         exit = fadeOut(tween(180)) +
                             slideOutVertically(targetOffsetY = { 36 }, animationSpec = tween(200))
                     ) {
+                        val cardBgColor = colorScheme.surfaceContainerHigh
                         LazyColumn(
                             state = listState,
                             modifier = Modifier.fillMaxSize(),
@@ -1091,97 +1306,82 @@ fun GestureSearchApp(
                         ) {
                             itemsIndexed(
                                 items = filteredItems,
-                                key = { index, item -> "${item.type}_${item.launchData}_${item.contactId}_$index" }
+                                key = { _, item -> "${item.type}_${item.launchData}_${item.contactId}_${item.title}" },
+                                contentType = { _, item -> item.type }
                             ) { index, item ->
                                 val cardShape = groupedCardShape(index, filteredItems.size)
-                                Card(
+                                // Lightweight Box instead of clickable Card/Surface: taps are handled by the
+                                // unified gesture layer above, cutting per-row Compose node count in half for 120Hz.
+                                Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .height(72.dp)
                                         .padding(start = 16.dp, end = cardEndPaddingDp)
-                                        .clip(cardShape)
-                                        .clickable { onItemClick(item) },
-                                    shape = cardShape,
-                                    colors = CardDefaults.cardColors(
-                                        containerColor = colorScheme.surfaceContainerHigh
-                                    )
+                                        .background(cardBgColor, cardShape)
+                                        .padding(start = 16.dp, end = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxSize()
-                                            .padding(start = 16.dp, end = 12.dp),
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        when (item.type) {
-                                            SearchItemType.CONTACT -> ContactAvatar(
-                                                displayName = item.title,
-                                                photoUri = item.photoUri,
-                                                modifier = Modifier.size(42.dp)
-                                            )
-                                            SearchItemType.SETTINGS, SearchItemType.SYSTEM_ACTION -> CategoryIconBadge(
-                                                icon = Icons.Default.Settings,
-                                                containerColor = colorScheme.tertiaryContainer,
-                                                contentColor = colorScheme.onTertiaryContainer
-                                            )
-                                            SearchItemType.APP, SearchItemType.ICON_PACK -> CachedAppIcon(
-                                                packageName = item.launchData,
-                                                modifier = Modifier.size(42.dp)
+                                    when (item.type) {
+                                        SearchItemType.CONTACT -> ContactAvatar(
+                                            displayName = item.title,
+                                            photoUri = item.photoUri,
+                                            modifier = Modifier.size(42.dp)
+                                        )
+                                        SearchItemType.SETTINGS, SearchItemType.SYSTEM_ACTION -> CategoryIconBadge(
+                                            icon = Icons.Default.Settings,
+                                            containerColor = colorScheme.tertiaryContainer,
+                                            contentColor = colorScheme.onTertiaryContainer
+                                        )
+                                        SearchItemType.APP, SearchItemType.ICON_PACK -> CachedAppIcon(
+                                            packageName = item.launchData,
+                                            modifier = Modifier.size(42.dp)
+                                        )
+                                    }
+                                    Spacer(Modifier.width(14.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        HighlightedText(
+                                            text = item.title,
+                                            query = searchQuery,
+                                            initials = item.initials,
+                                            initialIndices = item.initialIndices
+                                        )
+                                        Spacer(Modifier.height(2.dp))
+                                        val displaySubtitle = when (item.type) {
+                                            SearchItemType.APP -> if (isChinese) "应用软件" else "Application"
+                                            SearchItemType.ICON_PACK -> if (isChinese) "图标包" else "Icon Pack"
+                                            SearchItemType.SETTINGS, SearchItemType.SYSTEM_ACTION -> if (isChinese) "系统设置" else "System Settings"
+                                            SearchItemType.CONTACT -> item.subtitle
+                                        }
+                                        HighlightedSubtitle(displaySubtitle, searchQuery)
+                                    }
+                                    if (item.type == SearchItemType.CONTACT) {
+                                        Spacer(Modifier.width(8.dp))
+                                        // Direct Call badge (taps routed via gesture layer)
+                                        Box(
+                                            modifier = Modifier
+                                                .size(38.dp)
+                                                .background(colorScheme.secondaryContainer, CircleShape),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.Phone,
+                                                contentDescription = if (isChinese) "拨打电话" else "Call",
+                                                tint = colorScheme.onSecondaryContainer,
+                                                modifier = Modifier.size(18.dp)
                                             )
                                         }
-                                        Spacer(Modifier.width(14.dp))
-                                        Column(modifier = Modifier.weight(1f)) {
-                                            HighlightedText(
-                                                text = item.title,
-                                                query = searchQuery,
-                                                initials = item.initials,
-                                                initialIndices = item.initialIndices
+                                        Spacer(Modifier.width(8.dp))
+                                        // Direct SMS badge (taps routed via gesture layer)
+                                        Box(
+                                            modifier = Modifier
+                                                .size(38.dp)
+                                                .background(colorScheme.tertiaryContainer, CircleShape),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            SmsBubbleIcon(
+                                                tint = colorScheme.onTertiaryContainer,
+                                                modifier = Modifier.size(18.dp)
                                             )
-                                            Spacer(Modifier.height(2.dp))
-                                            val displaySubtitle = when (item.type) {
-                                                SearchItemType.APP -> if (isChinese) "应用软件" else "Application"
-                                                SearchItemType.ICON_PACK -> if (isChinese) "图标包" else "Icon Pack"
-                                                SearchItemType.SETTINGS, SearchItemType.SYSTEM_ACTION -> if (isChinese) "系统设置" else "System Settings"
-                                                SearchItemType.CONTACT -> item.subtitle
-                                            }
-                                            HighlightedSubtitle(displaySubtitle, searchQuery)
-                                        }
-                                        if (item.type == SearchItemType.CONTACT) {
-                                            Spacer(Modifier.width(8.dp))
-                                            // Direct Call button
-                                            Surface(
-                                                shape = CircleShape,
-                                                color = colorScheme.secondaryContainer,
-                                                modifier = Modifier
-                                                    .size(38.dp)
-                                                    .clip(CircleShape)
-                                                    .clickable { onRequestDialContact(item) }
-                                            ) {
-                                                Box(contentAlignment = Alignment.Center) {
-                                                    Icon(
-                                                        imageVector = Icons.Default.Phone,
-                                                        contentDescription = if (isChinese) "拨打电话" else "Call",
-                                                        tint = colorScheme.onSecondaryContainer,
-                                                        modifier = Modifier.size(18.dp)
-                                                    )
-                                                }
-                                            }
-                                            Spacer(Modifier.width(8.dp))
-                                            // Direct SMS button
-                                            Surface(
-                                                shape = CircleShape,
-                                                color = colorScheme.tertiaryContainer,
-                                                modifier = Modifier
-                                                    .size(38.dp)
-                                                    .clip(CircleShape)
-                                                    .clickable { onSmsContact(item) }
-                                            ) {
-                                                Box(contentAlignment = Alignment.Center) {
-                                                    SmsBubbleIcon(
-                                                        tint = colorScheme.onTertiaryContainer,
-                                                        modifier = Modifier.size(18.dp)
-                                                    )
-                                                }
-                                            }
                                         }
                                     }
                                 }
@@ -1220,56 +1420,20 @@ fun GestureSearchApp(
                         )
                     }
 
-                    // 4. Ink Canvas Layer (smooth quadratic strokes + soft glow + graceful fade-out)
-                    val inkColor = colorScheme.primary
-                    Canvas(modifier = Modifier.fillMaxSize()) {
-                        val fade = fadingAlpha.value
-                        if (fade > 0.01f && fadingPaths.isNotEmpty()) {
-                            for (path in fadingPaths) {
-                                drawPath(
-                                    path = path,
-                                    color = inkColor.copy(alpha = 0.18f * fade),
-                                    style = Stroke(inkGlowWidthPx, cap = StrokeCap.Round, join = StrokeJoin.Round)
-                                )
-                                drawPath(
-                                    path = path,
-                                    color = inkColor.copy(alpha = fade),
-                                    style = Stroke(inkStrokeWidthPx, cap = StrokeCap.Round, join = StrokeJoin.Round)
-                                )
-                            }
-                        }
-
-                        for (path in paths) {
-                            drawPath(
-                                path = path,
-                                color = inkColor.copy(alpha = 0.22f),
-                                style = Stroke(inkGlowWidthPx, cap = StrokeCap.Round, join = StrokeJoin.Round)
-                            )
-                            drawPath(
-                                path = path,
-                                color = inkColor,
-                                style = Stroke(inkStrokeWidthPx, cap = StrokeCap.Round, join = StrokeJoin.Round)
-                            )
-                        }
-
-                        if (currentPath.isNotEmpty()) {
-                            val livePath = buildSmoothPath(currentPath)
-                            drawPath(
-                                path = livePath,
-                                color = inkColor.copy(alpha = 0.24f),
-                                style = Stroke(inkGlowWidthPx, cap = StrokeCap.Round, join = StrokeJoin.Round)
-                            )
-                            drawPath(
-                                path = livePath,
-                                color = inkColor,
-                                style = Stroke(inkStrokeWidthPx, cap = StrokeCap.Round, join = StrokeJoin.Round)
-                            )
-                        }
-                    }
+                    // 4. Isolated Ink Canvas Layer (prevents stroke updates from recomposing LazyColumn)
+                    InkCanvasOverlay(
+                        inkColor = colorScheme.primary,
+                        inkStrokeWidthPx = inkStrokeWidthPx,
+                        inkGlowWidthPx = inkGlowWidthPx,
+                        paths = paths,
+                        fadingPaths = fadingPaths,
+                        currentPath = currentPath,
+                        fadingAlpha = fadingAlpha
+                    )
 
                     // 5. Full-Screen Unified Gesture Engine:
                     //    - 100% full-width handwriting
-                    //    - Straight upward swipe anywhere -> instant scroll handoff + inertial fling
+                    //    - Straight upward swipe anywhere -> seamless UserInput scroll + inertial fling
                     //    - 1.2s bidirectional scroll session window after scroll settles
                     Box(
                         modifier = Modifier
@@ -1279,15 +1443,24 @@ fun GestureSearchApp(
                                 awaitEachGesture {
                                     val down = awaitFirstDown(requireUnconsumed = false)
                                     val downPos = down.position
+
+                                    // Ignore touches starting inside the bottom system-navigation guard zone
+                                    // so swiping up to Home / Recents is never misread as 'l' or '1'.
+                                    if (downPos.y >= currentBottomExclusionY) {
+                                        return@awaitEachGesture
+                                    }
+
                                     val downTime = System.currentTimeMillis()
                                     val downUptime = down.uptimeMillis
                                     val timeOffset = downTime - downUptime
 
-                                    // Pause pending timers immediately on touch down
-                                    recognizeJob?.cancel()
-                                    flingJob?.cancel()
-                                    scrollSessionTimeoutJob?.cancel()
-                                    coroutineScope.launch { commitProgress.snapTo(0f) }
+                                    // Pause pending timers immediately on touch down (zero recompositions via refs)
+                                    refs.recognizeJob?.cancel()
+                                    refs.flingJob?.cancel()
+                                    refs.scrollSessionTimeoutJob?.cancel()
+                                    if (commitProgress.value > 0f) {
+                                        coroutineScope.launch { commitProgress.snapTo(0f) }
+                                    }
 
                                     val velocityTracker = VelocityTracker()
                                     velocityTracker.addPosition(down.uptimeMillis, downPos)
@@ -1301,6 +1474,8 @@ fun GestureSearchApp(
                                     var mode = GestureCaptureMode.UNDECIDED
                                     var prevPos = downPos
                                     val pendingPoints = mutableListOf(Pair(downPos, downTime))
+                                    var scrollDeltaChannel: Channel<Float>? = null
+                                    var flingVelocityDeferred: CompletableDeferred<Float>? = null
 
                                     fun enterWritingMode() {
                                         mode = GestureCaptureMode.WRITING
@@ -1311,122 +1486,169 @@ fun GestureSearchApp(
                                             currentPath.add(pt)
                                             sb.addPoint(Ink.Point.create(pt.x, pt.y, ts))
                                         }
-                                        strokeBuilder = sb
+                                        refs.strokeBuilder = sb
                                         view.triggerHaptic(currentHapticsEnabled, HapticFeedbackConstants.CLOCK_TICK, currentHapticStrength)
                                     }
 
-                                    fun enterScrollMode(initialDeltaY: Float) {
+                                    fun enterScrollMode(initialStepDy: Float) {
                                         mode = GestureCaptureMode.SCROLLING
                                         isInScrollSession = true
                                         currentPath.clear()
-                                        strokeBuilder = null
+                                        refs.strokeBuilder = null
                                         view.triggerHaptic(currentHapticsEnabled, HapticFeedbackConstants.GESTURE_START, currentHapticStrength)
-                                        if (abs(initialDeltaY) > 0.5f) {
-                                            listState.dispatchRawDelta(-initialDeltaY)
+
+                                        val deltaChannel = Channel<Float>(Channel.UNLIMITED)
+                                        val velocityDeferred = CompletableDeferred<Float>()
+                                        scrollDeltaChannel = deltaChannel
+                                        flingVelocityDeferred = velocityDeferred
+                                        if (abs(initialStepDy) > 0.5f) {
+                                            deltaChannel.trySend(-initialStepDy)
+                                        }
+
+                                        // Single continuous MutatePriority.UserInput scroll session covering both
+                                        // live drag and inertial fling -> keeps isScrollInProgress=true for Compose
+                                        // prefetching and Samsung LTPO 120Hz frame pacing with zero handoff stutter.
+                                        refs.flingJob?.cancel()
+                                        refs.flingJob = coroutineScope.launch(start = CoroutineStart.UNDISPATCHED) {
+                                            try {
+                                                listState.scroll(MutatePriority.UserInput) {
+                                                    for (delta in deltaChannel) {
+                                                        scrollBy(delta)
+                                                    }
+                                                    val velocityY = velocityDeferred.await()
+                                                    if (abs(velocityY) > 120f) {
+                                                        var prevValue = 0f
+                                                        AnimationState(
+                                                            initialValue = 0f,
+                                                            initialVelocity = -velocityY
+                                                        ).animateDecay(flingDecay) {
+                                                            val delta = value - prevValue
+                                                            prevValue = value
+                                                            val consumed = scrollBy(delta)
+                                                            if (abs(delta - consumed) > 1f) {
+                                                                cancelAnimation()
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            } catch (_: CancellationException) {
+                                                return@launch
+                                            }
+                                            scheduleScrollSessionTimeout()
                                         }
                                     }
 
-                                    while (true) {
-                                        val event = awaitPointerEvent()
-                                        val change = event.changes.firstOrNull { it.id == down.id }
-                                            ?: event.changes.firstOrNull()
-                                            ?: break
+                                    try {
+                                        while (true) {
+                                            val event = awaitPointerEvent()
+                                            val change = event.changes.firstOrNull { it.id == down.id }
+                                                ?: event.changes.firstOrNull()
+                                                ?: break
 
-                                        if (!change.pressed) {
-                                            break
-                                        }
+                                            if (!change.pressed) {
+                                                break
+                                            }
 
-                                        val pos = change.position
-                                        val stepDy = pos.y - prevPos.y
-                                        val totalDx = pos.x - downPos.x
-                                        val totalDy = pos.y - downPos.y
-                                        val totalDist = hypot(totalDx, totalDy)
+                                            val pos = change.position
+                                            val stepDy = pos.y - prevPos.y
+                                            val totalDx = pos.x - downPos.x
+                                            val totalDy = pos.y - downPos.y
+                                            val totalDist = hypot(totalDx, totalDy)
 
-                                        when (mode) {
-                                            GestureCaptureMode.UNDECIDED -> {
-                                                velocityTracker.addPosition(change.uptimeMillis, pos)
-                                                change.historical.forEach { hist ->
-                                                    pendingPoints.add(Pair(hist.position, hist.uptimeMillis + timeOffset))
-                                                }
-                                                pendingPoints.add(Pair(pos, change.uptimeMillis + timeOffset))
+                                            when (mode) {
+                                                GestureCaptureMode.UNDECIDED -> {
+                                                    change.historical.forEach { hist ->
+                                                        velocityTracker.addPosition(hist.uptimeMillis, hist.position)
+                                                        pendingPoints.add(Pair(hist.position, hist.uptimeMillis + timeOffset))
+                                                    }
+                                                    velocityTracker.addPosition(change.uptimeMillis, pos)
+                                                    pendingPoints.add(Pair(pos, change.uptimeMillis + timeOffset))
 
-                                                if (currentInScrollSession &&
-                                                    currentQuery.isNotEmpty() &&
-                                                    (listState.canScrollForward || listState.canScrollBackward)
-                                                ) {
-                                                    // Inside the 1.2s browse window: any vertical drag scrolls freely both up & down
-                                                    if (totalDist > touchSlop) {
-                                                        if (abs(totalDy) >= abs(totalDx) * 0.85f) {
-                                                            enterScrollMode(totalDy)
+                                                    if (currentInScrollSession &&
+                                                        currentQuery.isNotEmpty() &&
+                                                        (listState.canScrollForward || listState.canScrollBackward)
+                                                    ) {
+                                                        // Inside the 1.2s browse window: any vertical drag scrolls freely both up & down
+                                                        if (totalDist > touchSlop) {
+                                                            if (abs(totalDy) >= abs(totalDx) * 0.85f) {
+                                                                enterScrollMode(stepDy)
+                                                                change.consume()
+                                                            } else {
+                                                                // Distinct horizontal stroke exits browse window and writes/deletes immediately
+                                                                enterWritingMode()
+                                                                change.consume()
+                                                            }
+                                                        }
+                                                    } else if (canTriggerUpScroll) {
+                                                        // Show subtle live ink while deciding so handwriting feels instant
+                                                        if (totalDist > touchSlop * 0.5f) {
+                                                            currentPath.clear()
+                                                            for ((pt, _) in pendingPoints) currentPath.add(pt)
+                                                        }
+                                                        if (totalDy < -upSwipeThresholdPx && abs(totalDy) > abs(totalDx) * 2.4f) {
+                                                            // Straight upward swipe -> smooth scroll takeover (no frame-1 jump)
+                                                            enterScrollMode(stepDy)
                                                             change.consume()
-                                                        } else {
-                                                            // Distinct horizontal stroke exits browse window and writes/deletes immediately
+                                                        } else if (
+                                                            totalDist > writingLockDistancePx ||
+                                                            totalDy > touchSlop * 1.15f ||
+                                                            abs(totalDx) > touchSlop * 1.15f
+                                                        ) {
+                                                            enterWritingMode()
+                                                            change.consume()
+                                                        }
+                                                    } else {
+                                                        if (totalDist > touchSlop) {
                                                             enterWritingMode()
                                                             change.consume()
                                                         }
                                                     }
-                                                } else if (canTriggerUpScroll) {
-                                                    // Show subtle live ink while deciding so handwriting feels instant
-                                                    if (totalDist > touchSlop * 0.5f) {
-                                                        currentPath.clear()
-                                                        for ((pt, _) in pendingPoints) currentPath.add(pt)
-                                                    }
-                                                    if (totalDy < -upSwipeThresholdPx && abs(totalDy) > abs(totalDx) * 2.4f) {
-                                                        // Straight upward swipe -> instant scroll takeover
-                                                        enterScrollMode(totalDy)
-                                                        change.consume()
-                                                    } else if (
-                                                        totalDist > writingLockDistancePx ||
-                                                        totalDy > touchSlop * 1.15f ||
-                                                        abs(totalDx) > touchSlop * 1.15f
-                                                    ) {
-                                                        enterWritingMode()
-                                                        change.consume()
-                                                    }
-                                                } else {
-                                                    if (totalDist > touchSlop) {
-                                                        enterWritingMode()
-                                                        change.consume()
-                                                    }
                                                 }
-                                            }
 
-                                            GestureCaptureMode.SCROLLING -> {
-                                                velocityTracker.addPosition(change.uptimeMillis, pos)
-                                                if (abs(stepDy) > 0.1f) {
-                                                    listState.dispatchRawDelta(-stepDy)
+                                                GestureCaptureMode.SCROLLING -> {
+                                                    change.historical.forEach { hist ->
+                                                        velocityTracker.addPosition(hist.uptimeMillis, hist.position)
+                                                    }
+                                                    velocityTracker.addPosition(change.uptimeMillis, pos)
+                                                    if (stepDy != 0f) {
+                                                        scrollDeltaChannel?.trySend(-stepDy)
+                                                    }
+                                                    change.consume()
                                                 }
-                                                change.consume()
-                                            }
 
-                                            GestureCaptureMode.WRITING -> {
-                                                val moveTimeOffset = System.currentTimeMillis() - change.uptimeMillis
-                                                change.historical.forEach { hist ->
-                                                    currentPath.add(hist.position)
-                                                    strokeBuilder?.addPoint(
-                                                        Ink.Point.create(
-                                                            hist.position.x,
-                                                            hist.position.y,
-                                                            hist.uptimeMillis + moveTimeOffset
+                                                GestureCaptureMode.WRITING -> {
+                                                    val moveTimeOffset = System.currentTimeMillis() - change.uptimeMillis
+                                                    change.historical.forEach { hist ->
+                                                        currentPath.add(hist.position)
+                                                        refs.strokeBuilder?.addPoint(
+                                                            Ink.Point.create(
+                                                                hist.position.x,
+                                                                hist.position.y,
+                                                                hist.uptimeMillis + moveTimeOffset
+                                                            )
                                                         )
+                                                    }
+                                                    currentPath.add(pos)
+                                                    refs.strokeBuilder?.addPoint(
+                                                        Ink.Point.create(pos.x, pos.y, change.uptimeMillis + moveTimeOffset)
                                                     )
+                                                    change.consume()
                                                 }
-                                                currentPath.add(pos)
-                                                strokeBuilder?.addPoint(
-                                                    Ink.Point.create(pos.x, pos.y, change.uptimeMillis + moveTimeOffset)
-                                                )
-                                                change.consume()
                                             }
-                                        }
 
-                                        prevPos = pos
+                                            prevPos = pos
+                                        }
+                                    } catch (e: CancellationException) {
+                                        flingVelocityDeferred?.complete(0f)
+                                        scrollDeltaChannel?.close()
+                                        throw e
                                     }
 
                                     // Pointer released (UP / CANCEL)
                                     when (mode) {
                                         GestureCaptureMode.UNDECIDED -> {
                                             currentPath.clear()
-                                            strokeBuilder = null
+                                            refs.strokeBuilder = null
                                             if (paths.isNotEmpty()) {
                                                 // User tapped to draw the dot of a multi-stroke letter like 'i' or 'j'
                                                 val dotEnd = if (pendingPoints.size > 1) {
@@ -1440,14 +1662,9 @@ fun GestureSearchApp(
                                                     addPoint(Ink.Point.create(downPos.x, downPos.y, downTime))
                                                     addPoint(Ink.Point.create(dotEnd.x, dotEnd.y, System.currentTimeMillis().coerceAtLeast(downTime + 1L)))
                                                 }.build()
-                                                inkBuilder.addStroke(dotStroke)
+                                                refs.inkBuilder.addStroke(dotStroke)
                                                 view.triggerHaptic(currentHapticsEnabled, HapticFeedbackConstants.CLOCK_TICK, currentHapticStrength)
-                                                val dotDelay = if (currentSmartBoost) {
-                                                    (currentWritingDelay * 0.72f).toLong().coerceAtLeast(220L)
-                                                } else {
-                                                    currentWritingDelay
-                                                }
-                                                scheduleRecognition(dotDelay)
+                                                scheduleRecognition(currentWritingDelay)
                                             } else if (currentQuery.isNotEmpty()) {
                                                 val tapY = downPos.y.toInt() - listState.layoutInfo.beforeContentPadding
                                                 val tappedItem = listState.layoutInfo.visibleItemsInfo.find { itemInfo ->
@@ -1479,38 +1696,15 @@ fun GestureSearchApp(
 
                                         GestureCaptureMode.SCROLLING -> {
                                             val velocityY = velocityTracker.calculateVelocity().y
-                                            if (abs(velocityY) > 120f) {
-                                                flingJob = coroutineScope.launch {
-                                                    try {
-                                                        listState.scroll {
-                                                            var prevValue = 0f
-                                                            AnimationState(
-                                                                initialValue = 0f,
-                                                                initialVelocity = -velocityY
-                                                            ).animateDecay(flingDecay) {
-                                                                val delta = value - prevValue
-                                                                prevValue = value
-                                                                val consumed = scrollBy(delta)
-                                                                if (abs(delta - consumed) > 1f) {
-                                                                    cancelAnimation()
-                                                                }
-                                                            }
-                                                        }
-                                                    } catch (_: CancellationException) {
-                                                        return@launch
-                                                    }
-                                                    scheduleScrollSessionTimeout()
-                                                }
-                                            } else {
-                                                scheduleScrollSessionTimeout()
-                                            }
+                                            flingVelocityDeferred?.complete(velocityY)
+                                            scrollDeltaChannel?.close()
                                         }
 
                                         GestureCaptureMode.WRITING -> {
                                             val strokePointsSnapshot = currentPath.toList()
                                             if (strokePointsSnapshot.isNotEmpty()) {
                                                 paths.add(buildSmoothPath(strokePointsSnapshot))
-                                                strokeBuilder?.let { inkBuilder.addStroke(it.build()) }
+                                                refs.strokeBuilder?.let { refs.inkBuilder.addStroke(it.build()) }
                                             }
 
                                             // dp-based single-stroke flat left-swipe delete
@@ -1541,34 +1735,18 @@ fun GestureSearchApp(
                                                         )
                                                     }
                                                     paths.clear()
-                                                    inkBuilder = Ink.builder()
+                                                    refs.inkBuilder = Ink.builder()
                                                     currentPath.clear()
-                                                    strokeBuilder = null
-                                                    recognizeJob?.cancel()
+                                                    refs.strokeBuilder = null
+                                                    refs.recognizeJob?.cancel()
                                                     coroutineScope.launch { commitProgress.snapTo(0f) }
                                                     return@awaitEachGesture
                                                 }
                                             }
 
                                             currentPath.clear()
-                                            strokeBuilder = null
-
-                                            // Adaptive smart delay: fast-track curved single-stroke letters, keep full delay for multi-stroke stems
-                                            val effectiveDelay = if (currentSmartBoost) {
-                                                when {
-                                                    paths.size == 1 && isLikelyCompleteSingleStroke(strokePointsSnapshot, density) -> {
-                                                        minOf(currentWritingDelay, 250L)
-                                                    }
-                                                    paths.size >= 2 -> {
-                                                        (currentWritingDelay * 0.78f).toLong().coerceAtLeast(240L)
-                                                    }
-                                                    else -> currentWritingDelay
-                                                }
-                                            } else {
-                                                currentWritingDelay
-                                            }
-
-                                            scheduleRecognition(effectiveDelay)
+                                            refs.strokeBuilder = null
+                                            scheduleRecognition(currentWritingDelay)
                                         }
                                     }
                                 }
@@ -1584,11 +1762,11 @@ fun GestureSearchApp(
                         hapticsEnabled = hapticsEnabled,
                         hapticStrength = hapticStrength,
                         onDragStateChange = { dragging ->
-                            isFastScrollerDragging = dragging
+                            refs.isFastScrollerDragging = dragging
                             if (dragging) {
-                                recognizeJob?.cancel()
-                                flingJob?.cancel()
-                                scrollSessionTimeoutJob?.cancel()
+                                refs.recognizeJob?.cancel()
+                                refs.flingJob?.cancel()
+                                refs.scrollSessionTimeoutJob?.cancel()
                                 isInScrollSession = true
                             } else {
                                 scheduleScrollSessionTimeout()
@@ -1606,37 +1784,15 @@ fun GestureSearchApp(
                             .padding(horizontal = 20.dp, vertical = 18.dp),
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
-                        val progress = commitProgress.value
-                        AnimatedVisibility(
-                            visible = progress > 0.01f && progress < 0.99f,
-                            enter = fadeIn(tween(90)),
-                            exit = fadeOut(tween(120))
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .padding(bottom = 10.dp)
-                                    .width(96.dp)
-                                    .height(4.dp)
-                                    .clip(CircleShape)
-                                    .background(colorScheme.surfaceContainerHighest)
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxHeight()
-                                        .fillMaxWidth(progress)
-                                        .clip(CircleShape)
-                                        .background(colorScheme.primary)
-                                )
-                            }
-                        }
+                        CommitProgressBar(commitProgress = commitProgress)
 
                         // Scroll session status pill (shown during 1.2s free browse period)
                         ScrollSessionBanner(
                             visible = isInScrollSession && searchQuery.isNotEmpty(),
                             isChinese = isChinese,
                             onExitScrollSession = {
-                                scrollSessionTimeoutJob?.cancel()
-                                flingJob?.cancel()
+                                refs.scrollSessionTimeoutJob?.cancel()
+                                refs.flingJob?.cancel()
                                 isInScrollSession = false
                                 view.triggerHaptic(currentHapticsEnabled, HapticFeedbackConstants.CLOCK_TICK, currentHapticStrength)
                             },
@@ -1652,12 +1808,14 @@ fun GestureSearchApp(
                                 if (searchQuery.isNotEmpty()) {
                                     val previousChar = searchQuery.last().toString()
                                     val newPrefix = searchQuery.dropLast(1)
-                                    searchQuery = newPrefix + replacement
+                                    val updatedQuery = tryPromotePrefixToDigits(newPrefix, replacement, currentAllItems)
+                                    searchQuery = updatedQuery
+                                    val altPrefix = updatedQuery.dropLast(1)
                                     val updatedPool = (listOf(previousChar) + lastCandidates.filter { it != replacement })
                                         .distinct()
                                         .sortedByDescending { alt ->
                                             if (alt == previousChar) 2
-                                            else if (matchesAnyItem(currentAllItems, newPrefix + alt)) 1
+                                            else if (matchesAnyItem(currentAllItems, altPrefix + alt)) 1
                                             else 0
                                         }
                                         .take(4)
@@ -1763,12 +1921,12 @@ fun GestureSearchApp(
                                             searchQuery = ""
                                             lastCandidates = emptyList()
                                             isInScrollSession = false
-                                            scrollSessionTimeoutJob?.cancel()
-                                            flingJob?.cancel()
+                                            refs.scrollSessionTimeoutJob?.cancel()
+                                            refs.flingJob?.cancel()
                                             paths.clear()
                                             currentPath.clear()
-                                            inkBuilder = Ink.builder()
-                                            recognizeJob?.cancel()
+                                            refs.inkBuilder = Ink.builder()
+                                            refs.recognizeJob?.cancel()
                                             coroutineScope.launch { commitProgress.snapTo(0f) }
                                             view.triggerHaptic(currentHapticsEnabled, HapticFeedbackConstants.REJECT, currentHapticStrength)
                                         },
@@ -1890,8 +2048,6 @@ private fun SettingsScreen(
     onSearchIconPacksChange: (Boolean) -> Unit,
     writingSpeedDelay: Long,
     onWritingSpeedChange: (Long) -> Unit,
-    smartSingleStrokeBoost: Boolean,
-    onSmartSingleStrokeBoostChange: (Boolean) -> Unit,
     themeMode: ThemeMode,
     onThemeModeChange: (ThemeMode) -> Unit,
     dynamicColorEnabled: Boolean,
@@ -1956,7 +2112,7 @@ private fun SettingsScreen(
                             Icon(
                                 imageVector = Icons.Default.Person,
                                 contentDescription = null,
-                                tint = colorScheme.secondary,
+                                tint = colorScheme.primary,
                                 modifier = Modifier.size(20.dp)
                             )
                         }
@@ -1986,7 +2142,7 @@ private fun SettingsScreen(
                             Icon(
                                 imageVector = Icons.Default.Settings,
                                 contentDescription = null,
-                                tint = colorScheme.tertiary,
+                                tint = colorScheme.primary,
                                 modifier = Modifier.size(20.dp)
                             )
                         }
@@ -2000,7 +2156,7 @@ private fun SettingsScreen(
                             onCheckedChange = onSearchIconPacksChange
                         ) {
                             IconPackSymbol(
-                                tint = colorScheme.onSurfaceVariant,
+                                tint = colorScheme.primary,
                                 modifier = Modifier.size(18.dp)
                             )
                         }
@@ -2008,78 +2164,43 @@ private fun SettingsScreen(
                 }
             }
 
-            // Section 2: Writing Recognition Speed + Smart Adaptive Boost
+            // Section 2: Writing Recognition Speed
             item {
                 SettingSectionHeader(if (isChinese) "写入识别速度" else "Recognition Speed")
                 Card(
                     colors = CardDefaults.cardColors(containerColor = colorScheme.surfaceContainer),
                     shape = RoundedCornerShape(24.dp)
                 ) {
-                    Column {
-                        Column(modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 12.dp)) {
-                            val speedOptions = listOf(
-                                (if (isChinese) "快 300ms" else "Fast 300ms") to 300L,
-                                (if (isChinese) "中 500ms" else "Mid 500ms") to 500L,
-                                (if (isChinese) "慢 800ms" else "Slow 800ms") to 800L
-                            )
-                            SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                                speedOptions.forEachIndexed { index, (label, delayMs) ->
-                                    SegmentedButton(
-                                        selected = writingSpeedDelay == delayMs,
-                                        onClick = { onWritingSpeedChange(delayMs) },
-                                        shape = SegmentedButtonDefaults.itemShape(index = index, count = speedOptions.size)
-                                    ) {
-                                        Text(
-                                            text = label,
-                                            style = MaterialTheme.typography.labelMedium,
-                                            maxLines = 1
-                                        )
-                                    }
+                    Column(modifier = Modifier.padding(16.dp)) {
+                        val speedOptions = listOf(
+                            (if (isChinese) "快 300ms" else "Fast 300ms") to 300L,
+                            (if (isChinese) "中 500ms" else "Mid 500ms") to 500L,
+                            (if (isChinese) "慢 800ms" else "Slow 800ms") to 800L
+                        )
+                        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                            speedOptions.forEachIndexed { index, (label, delayMs) ->
+                                SegmentedButton(
+                                    selected = writingSpeedDelay == delayMs,
+                                    onClick = { onWritingSpeedChange(delayMs) },
+                                    shape = SegmentedButtonDefaults.itemShape(index = index, count = speedOptions.size)
+                                ) {
+                                    Text(
+                                        text = label,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        maxLines = 1
+                                    )
                                 }
                             }
-                            Spacer(Modifier.height(10.dp))
-                            Text(
-                                text = if (isChinese) {
-                                    "用于等待多笔画字母（如 t / f / x）落下一笔的间隔时间。"
-                                } else {
-                                    "Wait window for multi-stroke letters like t, f, or x."
-                                },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = colorScheme.onSurfaceVariant
-                            )
                         }
-                        HorizontalDivider(
-                            modifier = Modifier.padding(horizontal = 16.dp),
-                            color = colorScheme.outlineVariant.copy(alpha = 0.35f)
-                        )
-                        ListItem(
-                            modifier = Modifier.clickable { onSmartSingleStrokeBoostChange(!smartSingleStrokeBoost) },
-                            headlineContent = {
-                                Text(
-                                    text = if (isChinese) "单笔字母智能加速" else "Smart single-stroke boost",
-                                    style = MaterialTheme.typography.bodyLarge,
-                                    fontWeight = FontWeight.Medium,
-                                    color = colorScheme.onSurface
-                                )
+                        Spacer(Modifier.height(10.dp))
+                        Text(
+                            text = if (isChinese) {
+                                "用于等待多笔画字符（如 4 / t / f / x）落下一笔的间隔时间。"
+                            } else {
+                                "Wait window for multi-stroke characters like 4, t, f, or x."
                             },
-                            supportingContent = {
-                                Text(
-                                    text = if (isChinese) {
-                                        "一笔成形的曲线字母（如 s / c / o / w）自动缩短至约 250ms 极速上屏"
-                                    } else {
-                                        "Auto-commits curved single-stroke letters in ~250ms while keeping full wait for multi-stroke stems"
-                                    },
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = colorScheme.onSurfaceVariant
-                                )
-                            },
-                            trailingContent = {
-                                Switch(
-                                    checked = smartSingleStrokeBoost,
-                                    onCheckedChange = onSmartSingleStrokeBoostChange
-                                )
-                            },
-                            colors = ListItemDefaults.colors(containerColor = Color.Transparent)
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colorScheme.onSurfaceVariant
                         )
                     }
                 }
@@ -2150,7 +2271,7 @@ private fun SettingsScreen(
                             onCheckedChange = onHapticsChange
                         ) {
                             HapticWaveIcon(
-                                tint = colorScheme.secondary,
+                                tint = colorScheme.primary,
                                 modifier = Modifier.size(20.dp)
                             )
                         }
@@ -2220,7 +2341,7 @@ private fun SettingsScreen(
                         },
                         supportingContent = {
                             Text(
-                                text = if (isChinese) "查看全屏手写与上滑翻页操作" else "Tips for full-screen writing and scrolling",
+                                text = if (isChinese) "查看全屏手写与上滑滚动操作" else "Tips for full-screen writing and scrolling",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = colorScheme.onSurfaceVariant
                             )
@@ -2262,7 +2383,7 @@ private fun SettingsScreen(
                         null
                     }
                 }
-                val vName = packageInfo?.versionName ?: "1.7"
+                val vName = packageInfo?.versionName ?: "1.8"
                 val vCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                     packageInfo?.longVersionCode ?: BUILD_VERSION.toLong()
                 } else {
@@ -2294,6 +2415,92 @@ private fun SettingsScreen(
                     )
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun InkCanvasOverlay(
+    inkColor: Color,
+    inkStrokeWidthPx: Float,
+    inkGlowWidthPx: Float,
+    paths: List<Path>,
+    fadingPaths: List<Path>,
+    currentPath: List<Offset>,
+    fadingAlpha: Animatable<Float, *>
+) {
+    Canvas(modifier = Modifier.fillMaxSize()) {
+        val fade = fadingAlpha.value
+        if (fade > 0.01f && fadingPaths.isNotEmpty()) {
+            for (path in fadingPaths) {
+                drawPath(
+                    path = path,
+                    color = inkColor.copy(alpha = 0.18f * fade),
+                    style = Stroke(inkGlowWidthPx, cap = StrokeCap.Round, join = StrokeJoin.Round)
+                )
+                drawPath(
+                    path = path,
+                    color = inkColor.copy(alpha = fade),
+                    style = Stroke(inkStrokeWidthPx, cap = StrokeCap.Round, join = StrokeJoin.Round)
+                )
+            }
+        }
+
+        for (path in paths) {
+            drawPath(
+                path = path,
+                color = inkColor.copy(alpha = 0.22f),
+                style = Stroke(inkGlowWidthPx, cap = StrokeCap.Round, join = StrokeJoin.Round)
+            )
+            drawPath(
+                path = path,
+                color = inkColor,
+                style = Stroke(inkStrokeWidthPx, cap = StrokeCap.Round, join = StrokeJoin.Round)
+            )
+        }
+
+        if (currentPath.isNotEmpty()) {
+            val livePath = buildSmoothPath(currentPath)
+            drawPath(
+                path = livePath,
+                color = inkColor.copy(alpha = 0.24f),
+                style = Stroke(inkGlowWidthPx, cap = StrokeCap.Round, join = StrokeJoin.Round)
+            )
+            drawPath(
+                path = livePath,
+                color = inkColor,
+                style = Stroke(inkStrokeWidthPx, cap = StrokeCap.Round, join = StrokeJoin.Round)
+            )
+        }
+    }
+}
+
+@Composable
+private fun CommitProgressBar(
+    commitProgress: Animatable<Float, *>
+) {
+    val colorScheme = MaterialTheme.colorScheme
+    val progress = commitProgress.value
+    AnimatedVisibility(
+        visible = progress > 0.01f && progress < 0.99f,
+        enter = fadeIn(tween(90)),
+        exit = fadeOut(tween(120))
+    ) {
+        Box(
+            modifier = Modifier
+                .padding(bottom = 10.dp)
+                .width(96.dp)
+                .height(4.dp)
+                .clip(CircleShape)
+                .background(colorScheme.surfaceContainerHighest)
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxHeight()
+                    .fillMaxWidth(progress)
+                    .clip(CircleShape)
+                    .background(colorScheme.primary)
+            )
         }
     }
 }
