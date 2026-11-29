@@ -18,20 +18,8 @@
 -dontwarn com.hp.hpl.sparta.**
 -dontwarn net.sourceforge.pinyin4j.**
 
-# R8 Full Mode: preserve no-arg constructors for Firebase/ML Kit ComponentRegistrars & AndroidX Initializers
--keep class * implements com.google.firebase.components.ComponentRegistrar {
-    public <init>();
-    *;
-}
--keep class * implements androidx.startup.Initializer {
-    public <init>();
-}
--keep class * extends androidx.work.ListenableWorker {
-    public <init>(android.content.Context, androidx.work.WorkerParameters);
-}
-
-# Preserve ML Kit Digital Ink classes, JNI callbacks (libdigitalink.so), and Gson manifest models
+# Preserve generic signatures, inner classes, and runtime-visible annotations for Compose / Kotlin
 -keepattributes Signature,InnerClasses,EnclosingMethod,RuntimeVisibleAnnotations
--keep class com.google.mlkit.** { *; }
--keep class com.google.gson.** { *; }
--dontwarn com.google.mlkit.**
+
+# Keep assistant service classes referenced by component name string in voice_interaction_service.xml
+-keep class com.gesture.explode.service.** { *; }

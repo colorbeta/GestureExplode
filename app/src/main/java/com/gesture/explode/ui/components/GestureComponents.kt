@@ -1,7 +1,12 @@
 package com.gesture.explode.ui.components
 
+import android.content.ComponentName
+import android.content.Context
+import android.content.pm.LauncherApps
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.os.UserHandle
+import android.os.UserManager
 import android.util.LruCache
 import android.view.HapticFeedbackConstants
 import androidx.compose.animation.AnimatedVisibility
@@ -45,11 +50,13 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -60,6 +67,7 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -89,11 +97,16 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.graphics.drawable.toBitmap
+import com.gesture.explode.R
+import com.gesture.explode.data.AppShortcutItem
+import com.gesture.explode.data.SearchItem
+import com.gesture.explode.data.SearchItemType
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -101,29 +114,75 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
- * In-memory LRU cache for app launcher icons to eliminate flicker during fast list scrolling.
+ * In-memory LRU cache for app launcher icons (density-aware & profile-aware)
+ * to eliminate flicker and scaling blur during fast 120Hz list scrolling.
  */
 object AppIconCache {
-    private val cache = LruCache<String, ImageBitmap>(256)
+    private val cache = LruCache<String, ImageBitmap>(280)
 
-    fun get(packageName: String): ImageBitmap? = cache.get(packageName)
+    fun cacheKey(item: SearchItem): String = item.uniqueKey
 
-    fun put(packageName: String, bitmap: ImageBitmap) {
-        cache.put(packageName, bitmap)
+    fun get(key: String): ImageBitmap? = cache.get(key)
+
+    fun put(key: String, bitmap: ImageBitmap) {
+        cache.put(key, bitmap)
+    }
+
+    fun loadIconBitmap(
+        context: Context,
+        packageName: String,
+        componentName: ComponentName?,
+        userSerialNumber: Long,
+        targetSizePx: Int
+    ): ImageBitmap? {
+        val size = targetSizePx.coerceIn(96, 224)
+        val pm = context.packageManager
+        try {
+            if (userSerialNumber != 0L && componentName != null) {
+                val la = context.getSystemService(Context.LAUNCHER_APPS_SERVICE) as? LauncherApps
+                val um = context.getSystemService(Context.USER_SERVICE) as? UserManager
+                val user: UserHandle? = um?.getUserForSerialNumber(userSerialNumber)
+                if (la != null && user != null) {
+                    val info = la.getActivityList(packageName, user)
+                        .firstOrNull { it.componentName == componentName }
+                    if (info != null) {
+                        val badged = info.getBadgedIcon(0)
+                        return badged.toBitmap(size, size).asImageBitmap()
+                    }
+                }
+            }
+            val drawable = if (componentName != null) {
+                try {
+                    pm.getActivityIcon(componentName)
+                } catch (_: Exception) {
+                    pm.getApplicationIcon(packageName)
+                }
+            } else {
+                pm.getApplicationIcon(packageName)
+            }
+            return drawable.toBitmap(size, size).asImageBitmap()
+        } catch (_: Exception) {
+            return null
+        }
     }
 
     /**
      * Quietly pre-decodes app icons into RAM on a background thread so fast scrolling
      * hits memory cache with zero Binder/Bitmap decode spikes mid-fling.
      */
-    fun preload(context: android.content.Context, packageNames: List<String>) {
-        val pm = context.packageManager
-        for (pkg in packageNames.take(240)) {
-            if (cache.get(pkg) != null) continue
-            try {
-                val drawable = pm.getApplicationIcon(pkg)
-                cache.put(pkg, drawable.toBitmap(120, 120).asImageBitmap())
-            } catch (_: Exception) {
+    fun preload(context: Context, items: List<SearchItem>, targetSizePx: Int) {
+        for (item in items.take(240)) {
+            val key = cacheKey(item)
+            if (cache.get(key) != null) continue
+            val bmp = loadIconBitmap(
+                context = context,
+                packageName = item.launchData,
+                componentName = item.componentName,
+                userSerialNumber = item.userSerialNumber,
+                targetSizePx = targetSizePx
+            )
+            if (bmp != null) {
+                cache.put(key, bmp)
             }
         }
     }
@@ -146,25 +205,29 @@ private val AppIconShape = RoundedCornerShape(10.dp)
 
 @Composable
 fun CachedAppIcon(
-    packageName: String,
+    item: SearchItem,
     modifier: Modifier = Modifier
 ) {
-    val cached = remember(packageName) { AppIconCache.get(packageName) }
-    var imageBitmap by remember(packageName) { mutableStateOf(cached) }
+    val key = remember(item.uniqueKey) { AppIconCache.cacheKey(item) }
+    val density = LocalDensity.current
+    val targetSizePx = remember(density) { with(density) { 42.dp.roundToPx().coerceIn(108, 224) } }
+    val cached = remember(key) { AppIconCache.get(key) }
+    var imageBitmap by remember(key) { mutableStateOf(cached) }
 
     if (imageBitmap == null) {
         val context = LocalContext.current
-        LaunchedEffect(packageName) {
+        LaunchedEffect(key, targetSizePx) {
             val loaded = withContext(Dispatchers.IO) {
-                try {
-                    val drawable = context.packageManager.getApplicationIcon(packageName)
-                    drawable.toBitmap(120, 120).asImageBitmap()
-                } catch (_: Exception) {
-                    null
-                }
+                AppIconCache.loadIconBitmap(
+                    context = context,
+                    packageName = item.launchData,
+                    componentName = item.componentName,
+                    userSerialNumber = item.userSerialNumber,
+                    targetSizePx = targetSizePx
+                )
             }
             if (loaded != null) {
-                AppIconCache.put(packageName, loaded)
+                AppIconCache.put(key, loaded)
                 imageBitmap = loaded
             }
         }
@@ -184,10 +247,17 @@ fun CachedAppIcon(
                 .background(MaterialTheme.colorScheme.surfaceContainerHighest),
             contentAlignment = Alignment.Center
         ) {
-            AppsGridIcon(
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.size(20.dp)
-            )
+            if (item.type == SearchItemType.ICON_PACK) {
+                IconPackSymbol(
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(20.dp)
+                )
+            } else {
+                AppsGridIcon(
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
         }
     }
 }
@@ -311,40 +381,35 @@ fun AppsGridIcon(
 }
 
 /**
- * Clean stacked-cards / icon-pack symbol drawn with Canvas for the Icon Packs setting row.
+ * Uploaded monochrome Icon Pack symbol tinted to theme color.
  */
 @Composable
 fun IconPackSymbol(
     tint: Color,
     modifier: Modifier = Modifier
 ) {
-    Canvas(modifier = modifier) {
-        val w = size.width
-        val h = size.height
-        val strokeW = w * 0.10f
-        // Back offset frame
-        drawRoundRect(
-            color = tint.copy(alpha = 0.45f),
-            topLeft = Offset(w * 0.26f, h * 0.08f),
-            size = Size(w * 0.66f, h * 0.66f),
-            cornerRadius = CornerRadius(w * 0.16f, w * 0.16f),
-            style = Stroke(width = strokeW)
-        )
-        // Front primary icon tile
-        drawRoundRect(
-            color = tint,
-            topLeft = Offset(w * 0.08f, h * 0.26f),
-            size = Size(w * 0.66f, h * 0.66f),
-            cornerRadius = CornerRadius(w * 0.16f, w * 0.16f),
-            style = Stroke(width = strokeW)
-        )
-        // Center dot representing stylized icon glyph
-        drawCircle(
-            color = tint,
-            radius = w * 0.11f,
-            center = Offset(w * 0.41f, h * 0.59f)
-        )
-    }
+    Icon(
+        painter = painterResource(id = R.drawable.ic_icon_pack),
+        contentDescription = null,
+        tint = tint,
+        modifier = modifier
+    )
+}
+
+/**
+ * Uploaded monochrome App Shortcuts symbol tinted to theme color.
+ */
+@Composable
+fun ShortcutsSymbol(
+    tint: Color,
+    modifier: Modifier = Modifier
+) {
+    Icon(
+        painter = painterResource(id = R.drawable.ic_shortcuts),
+        contentDescription = null,
+        tint = tint,
+        modifier = modifier
+    )
 }
 
 /**
@@ -960,17 +1025,19 @@ fun GestureGuideBottomSheet(
 
             val tips = if (isChinese) {
                 listOf(
-                    "全屏自由手写" to "屏幕任意位置均可直接手写字母、数字或中文拼音首字母，多笔画会自动合并识别。",
-                    "垂直上滑滚动（1.2秒自由浏览）" to "结果超出一屏时，在屏幕任意位置垂直向上滑即刻切换流畅滚动；停稳后 1.2 秒内上下往返自由滚动，也可拖动右侧快速滑块直达任意位置。",
+                    "全屏自由手写" to "屏幕任意位置快速手写字母、数字或中文拼音首字母/全拼，多笔画会自动合并识别。",
+                    "长按或上滑流畅滚动" to "结果出现时，按住屏幕停顿片刻即可自由上下滑动浏览；超出一屏时也可直接向上直滑滚动，或拖动右侧滑块直达。",
                     "单笔向左平划退格" to "水平向左滑过屏幕可删除最后一个字符；也可直接点击底部胶囊左侧的退格键。",
-                    "候选字符一键纠错" to "遇到 f/t、d/o 等易混淆字母识别偏差时，点击搜索框上方的候选气泡即可直接替换末位。"
+                    "候选字符一键纠错" to "遇到 f/t、d/o 等易混淆字母识别偏差时，点击搜索框上方的候选气泡即可直接替换末位。",
+                    "右侧快捷方式入口" to "支持快捷方式的应用会在条目右侧显示快捷图标，点击可直达内部页面；在设置中开启「数字助理授权」后可解锁微信收付款/二维码等全部动态快捷方式。"
                 )
             } else {
                 listOf(
                     "Full-screen writing" to "Write letters, digits, or initials anywhere on screen. Multi-stroke characters merge automatically.",
-                    "Swipe up to scroll + Fast Scroller" to "Swipe straight up anywhere to scroll smoothly with a 1.2s bidirectional browse window, or drag the right-edge pill handle.",
+                    "Hold to scroll + Fast Scroller" to "Hold briefly anywhere to scroll up & down freely, swipe straight up when scrollable, or drag the right-edge pill handle.",
                     "Swipe left to backspace" to "Draw a flat single stroke to the left to remove the last character, or tap the backspace key below.",
-                    "One-tap candidate fix" to "If similar letters like f/t or d/o are misread, tap a candidate chip above the search pill to swap instantly."
+                    "One-tap candidate fix" to "If similar letters like f/t or d/o are misread, tap a candidate chip above the search pill to swap instantly.",
+                    "App shortcuts button" to "Supported apps display a shortcut icon on the right. Set Gesture Explode as Default Digital Assistant in Settings to unlock all dynamic shortcuts."
                 )
             }
 
@@ -1028,6 +1095,192 @@ fun GestureGuideBottomSheet(
             }
         }
     }
+}
+
+/**
+ * Material 3 dialog displaying an app's resolved long-press shortcuts.
+ */
+@Composable
+fun AppShortcutsDialog(
+    item: SearchItem,
+    shortcuts: List<AppShortcutItem>,
+    isChinese: Boolean,
+    hasShortcutHostPermission: Boolean = false,
+    onRequestShortcutHostPermission: (() -> Unit)? = null,
+    onLaunchApp: () -> Unit,
+    onSelectShortcut: (AppShortcutItem) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val colorScheme = MaterialTheme.colorScheme
+    val context = LocalContext.current
+    val density = LocalDensity.current
+    val shortcutIconPx = remember(density) { with(density) { 24.dp.roundToPx().coerceIn(48, 96) } }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = colorScheme.surfaceContainerLow,
+        title = {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .clickable(onClick = onLaunchApp)
+                    .padding(vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                CachedAppIcon(
+                    item = item,
+                    modifier = Modifier.size(38.dp)
+                )
+                Spacer(Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = item.title,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = colorScheme.onSurface
+                    )
+                    Text(
+                        text = if (isChinese) "快捷方式" else "App Shortcuts",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(18.dp),
+                    color = colorScheme.surfaceContainer
+                ) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        shortcuts.forEachIndexed { idx, shortcut ->
+                            var shortcutIcon by remember(shortcut.id, shortcut.iconResId, shortcut.launcherShortcutId) {
+                                mutableStateOf<ImageBitmap?>(null)
+                            }
+                            if (shortcutIcon == null && (shortcut.shortcutInfo != null || (shortcut.iconResId != 0 && shortcut.iconPackageName != null))) {
+                                LaunchedEffect(shortcut.id, shortcut.iconResId, shortcut.launcherShortcutId) {
+                                    shortcutIcon = withContext(Dispatchers.IO) {
+                                        try {
+                                            val info = shortcut.shortcutInfo
+                                            if (info != null) {
+                                                val la = context.getSystemService(Context.LAUNCHER_APPS_SERVICE) as? LauncherApps
+                                                val drawable = la?.getShortcutIconDrawable(info, context.resources.displayMetrics.densityDpi)
+                                                if (drawable != null) {
+                                                    return@withContext drawable.toBitmap(shortcutIconPx, shortcutIconPx).asImageBitmap()
+                                                }
+                                            }
+                                            if (shortcut.iconResId != 0 && shortcut.iconPackageName != null) {
+                                                val res = context.packageManager.getResourcesForApplication(shortcut.iconPackageName)
+                                                res.getDrawable(shortcut.iconResId, null)
+                                                    ?.toBitmap(shortcutIconPx, shortcutIconPx)
+                                                    ?.asImageBitmap()
+                                            } else {
+                                                null
+                                            }
+                                        } catch (_: Exception) {
+                                            null
+                                        }
+                                    }
+                                }
+                            }
+
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { onSelectShortcut(shortcut) }
+                                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(32.dp)
+                                        .clip(CircleShape)
+                                        .background(colorScheme.secondaryContainer.copy(alpha = 0.75f)),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    val bmp = shortcutIcon
+                                    if (bmp != null) {
+                                        Image(
+                                            bitmap = bmp,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                    } else {
+                                        ShortcutsSymbol(
+                                            tint = colorScheme.onSecondaryContainer,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
+                                Spacer(Modifier.width(12.dp))
+                                Text(
+                                    text = shortcut.label,
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    color = colorScheme.onSurface,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                            if (idx < shortcuts.lastIndex) {
+                                HorizontalDivider(
+                                    modifier = Modifier.padding(horizontal = 14.dp),
+                                    color = colorScheme.outlineVariant.copy(alpha = 0.35f)
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (!hasShortcutHostPermission && onRequestShortcutHostPermission != null) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = colorScheme.secondaryContainer.copy(alpha = 0.55f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .clickable(onClick = onRequestShortcutHostPermission)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = if (isChinese) {
+                                    "获取微信付款等动态快捷方式跳转 · 去开启"
+                                } else {
+                                    "Access dynamic app shortcuts (e.g. WeChat Pay) · Enable"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colorScheme.onSecondaryContainer,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                                contentDescription = null,
+                                tint = colorScheme.onSecondaryContainer,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onLaunchApp) {
+                Text(if (isChinese) "打开应用" else "Open App")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(if (isChinese) "取消" else "Cancel")
+            }
+        }
+    )
 }
 
 /**

@@ -1,7 +1,11 @@
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
 }
+
+val signingPropsFile = rootProject.file("signing.properties")
 
 android {
     namespace = "com.gesture.explode"
@@ -14,16 +18,41 @@ android {
         // 回退到 34
         targetSdk = 34
         //内部测试版本号
-        versionCode = 260439
-        versionName = "1.8"
+        versionCode = 261129
+        versionName = "2.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+        ndk {
+            abiFilters += "arm64-v8a"
+        }
+    }
+
+    signingConfigs {
+        if (signingPropsFile.exists()) {
+            val props = Properties().apply {
+                signingPropsFile.inputStream().use { load(it) }
+            }
+            val storePath = props.getProperty("storeFile")
+            if (!storePath.isNullOrBlank() && rootProject.file(storePath).exists()) {
+                create("release") {
+                    storeFile = rootProject.file(storePath)
+                    storePassword = props.getProperty("storePassword")
+                    keyAlias = props.getProperty("keyAlias")
+                    keyPassword = props.getProperty("keyPassword")
+                    enableV1Signing = true
+                    enableV2Signing = true
+                    enableV3Signing = true
+                }
+            }
+        }
     }
 
     buildTypes {
         release {
-            isMinifyEnabled = false
-            isShrinkResources = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            signingConfig = signingConfigs.findByName("release")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -64,5 +93,4 @@ dependencies {
     debugImplementation(libs.androidx.compose.ui.test.manifest)
 
     implementation("com.belerweb:pinyin4j:2.5.1")
-    implementation("com.google.mlkit:digital-ink-recognition:19.0.0")
 }

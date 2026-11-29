@@ -10,6 +10,7 @@ local.properties
 # --- Android 项目构建文件 ---
 .gradle/
 build/
+app/release/
 captures/
 bin/
 gen/
@@ -17,9 +18,6 @@ gen/
 # --- Android Studio / IntelliJ 配置文件 ---
 .idea/
 *.iml
-.idea/modules.xml
-.idea/workspace.xml
-.idea/libraries/
 
 # --- 缓存与日志 ---
 *.log
