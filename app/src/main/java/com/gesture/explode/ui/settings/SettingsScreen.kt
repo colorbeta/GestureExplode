@@ -28,7 +28,9 @@ import androidx.compose.material.icons.filled.Star
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CenterAlignedTopAppBar
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -40,7 +42,9 @@ import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
@@ -54,6 +58,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.background
 import com.gesture.explode.R
+import com.gesture.explode.domain.InkEngineMode
+import com.gesture.explode.domain.MlKitModelState
 import com.gesture.explode.ui.components.AppsGridIcon
 import com.gesture.explode.ui.components.HapticWaveIcon
 import com.gesture.explode.ui.components.IconPackSymbol
@@ -81,6 +87,13 @@ fun SettingsScreen(
     onSearchIconPacksChange: (Boolean) -> Unit,
     smartRankingEnabled: Boolean,
     onSmartRankingChange: (Boolean) -> Unit,
+    inkEngineMode: InkEngineMode,
+    onInkEngineModeChange: (InkEngineMode) -> Unit,
+    mlKitSupported: Boolean,
+    mlKitState: MlKitModelState,
+    mlKitError: String?,
+    onDownloadMlKitModel: () -> Unit,
+    onDeleteMlKitModel: () -> Unit,
     writingSpeedDelay: Long,
     onWritingSpeedChange: (Long) -> Unit,
     themeMode: ThemeMode,
@@ -292,14 +305,179 @@ fun SettingsScreen(
                 }
             }
 
-            // Section 2: Writing Recognition Speed
+            // Section 2: Recognition Engine & Speed
             item {
-                SettingSectionHeader(if (isChinese) "写入识别速度" else "Recognition Speed")
+                SettingSectionHeader(if (isChinese) "手写识别引擎与速度" else "Recognition Engine & Speed")
                 Card(
                     colors = CardDefaults.cardColors(containerColor = colorScheme.surfaceContainer),
                     shape = RoundedCornerShape(24.dp)
                 ) {
                     Column(modifier = Modifier.padding(16.dp)) {
+                        Text(
+                            text = if (isChinese) "识别引擎（0-9 / A-Z）" else "Recognition Engine (0-9 / A-Z)",
+                            style = MaterialTheme.typography.bodyLarge,
+                            fontWeight = FontWeight.Medium,
+                            color = colorScheme.onSurface
+                        )
+                        Spacer(Modifier.height(8.dp))
+
+                        if (!mlKitSupported) {
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = colorScheme.surfaceContainerHigh,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = if (isChinese) {
+                                        "内置双流离线引擎（在线轨迹 Transformer + 图像 CNN · 零联网权限）"
+                                    } else {
+                                        "Built-in Dual-Stream Offline Engine (StrokeTransformer + CNN · Zero Network)"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colorScheme.primary,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                                )
+                            }
+                        } else {
+                            val mlReady = mlKitState == MlKitModelState.READY_OFFLINE
+                            val engineOptions = listOf(
+                                (if (isChinese) "内置双流引擎" else "Built-in Dual") to InkEngineMode.BUILTIN_DUAL,
+                                (if (isChinese) "ML Kit 增强" else "ML Kit Pro") to InkEngineMode.MLKIT_ENHANCED
+                            )
+                            SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                                engineOptions.forEachIndexed { idx, (label, mode) ->
+                                    val selected = if (mode == InkEngineMode.MLKIT_ENHANCED) {
+                                        inkEngineMode == InkEngineMode.MLKIT_ENHANCED && mlReady
+                                    } else {
+                                        inkEngineMode == InkEngineMode.BUILTIN_DUAL || !mlReady
+                                    }
+                                    SegmentedButton(
+                                        selected = selected,
+                                        onClick = {
+                                            if (mode == InkEngineMode.MLKIT_ENHANCED && !mlReady) {
+                                                onDownloadMlKitModel()
+                                            } else {
+                                                onInkEngineModeChange(mode)
+                                            }
+                                        },
+                                        shape = SegmentedButtonDefaults.itemShape(index = idx, count = engineOptions.size)
+                                    ) {
+                                        Text(
+                                            text = label,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            maxLines = 1
+                                        )
+                                    }
+                                }
+                            }
+
+                            Spacer(Modifier.height(10.dp))
+
+                            when (mlKitState) {
+                                MlKitModelState.NOT_DOWNLOADED, MlKitModelState.ERROR -> {
+                                    Text(
+                                        text = if (isChinese) {
+                                            if (mlKitState == MlKitModelState.ERROR) {
+                                                "下载失败（${mlKitError ?: "请检查网络"}）。联网下载一次后即自动停止联网并永久离线运行。"
+                                            } else {
+                                                "默认使用内置双流离线引擎（0 网络请求）；可按需联网下载一次 Google 增强模型（约 20MB），下载完成后锁死联网、永久离线运行。"
+                                            }
+                                        } else {
+                                            if (mlKitState == MlKitModelState.ERROR) {
+                                                "Download failed (${mlKitError ?: "check network"}). Downloads once and runs 100% offline thereafter."
+                                            } else {
+                                                "Uses built-in dual-stream offline engine by default. Optionally download Google ML Kit (~20MB) once, then run offline forever."
+                                            }
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = if (mlKitState == MlKitModelState.ERROR) colorScheme.error else colorScheme.onSurfaceVariant
+                                    )
+                                    Spacer(Modifier.height(10.dp))
+                                    FilledTonalButton(
+                                        onClick = onDownloadMlKitModel,
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Text(
+                                            text = if (isChinese) {
+                                                if (mlKitState == MlKitModelState.ERROR) "重试联网下载（仅一次）" else "联网下载一次增强模型并启用"
+                                            } else {
+                                                if (mlKitState == MlKitModelState.ERROR) "Retry One-Time Download" else "Download Once & Enable"
+                                            }
+                                        )
+                                    }
+                                }
+                                MlKitModelState.DOWNLOADING -> {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(vertical = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(18.dp),
+                                            strokeWidth = 2.2.dp,
+                                            color = colorScheme.primary
+                                        )
+                                        Spacer(Modifier.width(10.dp))
+                                        Text(
+                                            text = if (isChinese) {
+                                                "正在下载增强模型（完成后将自动锁死后续联网）..."
+                                            } else {
+                                                "Downloading model (network locks off once complete)..."
+                                            },
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = colorScheme.primary
+                                        )
+                                    }
+                                }
+                                MlKitModelState.READY_OFFLINE -> {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = if (isChinese) {
+                                                if (inkEngineMode == InkEngineMode.MLKIT_ENHANCED) {
+                                                    "增强模型已就绪 · 已停止联网，纯离线运行中"
+                                                } else {
+                                                    "增强模型已缓存于本地（当前使用内置双流引擎）"
+                                                }
+                                            } else {
+                                                if (inkEngineMode == InkEngineMode.MLKIT_ENHANCED) {
+                                                    "Enhanced model ready · Network locked off, running offline"
+                                                } else {
+                                                    "Enhanced model cached locally (Built-in Dual active)"
+                                                }
+                                            },
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = colorScheme.primary,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        TextButton(onClick = onDeleteMlKitModel) {
+                                            Text(
+                                                text = if (isChinese) "删除模型" else "Delete",
+                                                style = MaterialTheme.typography.labelMedium
+                                            )
+                                        }
+                                    }
+                                }
+                                MlKitModelState.UNSUPPORTED -> Unit
+                            }
+                        }
+
+                        HorizontalDivider(
+                            modifier = Modifier.padding(vertical = 14.dp),
+                            color = colorScheme.outlineVariant.copy(alpha = 0.35f)
+                        )
+
+                        Text(
+                            text = if (isChinese) "多笔等待间隔" else "Multi-Stroke Wait Delay",
+                            style = MaterialTheme.typography.bodyLarge,
+                            fontWeight = FontWeight.Medium,
+                            color = colorScheme.onSurface
+                        )
+                        Spacer(Modifier.height(10.dp))
+
                         val speedOptions = listOf(
                             (if (isChinese) "快 300ms" else "Fast 300ms") to 300L,
                             (if (isChinese) "中 500ms" else "Mid 500ms") to 500L,

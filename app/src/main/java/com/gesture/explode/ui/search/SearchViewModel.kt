@@ -20,6 +20,9 @@ import com.gesture.explode.data.SearchItemType
 import com.gesture.explode.data.ShortcutResolver
 import com.gesture.explode.data.UserPreferences
 import com.gesture.explode.data.detectDeviceBrand
+import com.gesture.explode.domain.InkEngineMode
+import com.gesture.explode.domain.MlKitBridgeProvider
+import com.gesture.explode.domain.MlKitModelState
 import com.gesture.explode.domain.OfflineInkRecognizer
 import com.gesture.explode.domain.RecognitionDecision
 import com.gesture.explode.domain.SearchEngine
@@ -46,6 +49,7 @@ class SearchViewModel(application: Application) : AndroidViewModel(application) 
     private val appContext = application.applicationContext
     private val prefsRepo = PreferencesRepository(appContext)
     private val catalogRepo = CatalogRepository(appContext)
+    private val mlKitBridge = MlKitBridgeProvider.create(appContext)
     private val deviceBrand = detectDeviceBrand()
     private var isChinese: Boolean = Locale.getDefault().language == "zh"
 
@@ -58,6 +62,9 @@ class SearchViewModel(application: Application) : AndroidViewModel(application) 
     private var contactsReloadJob: Job? = null
 
     val preferences: StateFlow<UserPreferences> = prefsRepo.preferences
+    val mlKitSupported: Boolean = mlKitBridge.isSupported
+    val mlKitState: StateFlow<MlKitModelState> = mlKitBridge.state
+    val mlKitError: StateFlow<String?> = mlKitBridge.errorMessage
 
     private val _isModelReady = MutableStateFlow(false)
     val isModelReady: StateFlow<Boolean> = _isModelReady.asStateFlow()
@@ -125,9 +132,24 @@ class SearchViewModel(application: Application) : AndroidViewModel(application) 
 
     init {
         viewModelScope.launch(Dispatchers.Default) {
-            val loaded = appContext.assets.open("emnist_cnn.bin").use { OfflineInkRecognizer.load(it) }
+            val loaded = appContext.assets.open("emnist_cnn.bin").use { cnnIn ->
+                appContext.assets.open("stroke_transformer_alnum.bin").use { trIn ->
+                    OfflineInkRecognizer.load(cnnIn, trIn)
+                }
+            }
             recognizer = loaded
             _isModelReady.value = true
+        }
+
+        if (mlKitBridge.isSupported) {
+            viewModelScope.launch(Dispatchers.IO) {
+                mlKitBridge.checkLocalModelStatus()
+                if (preferences.value.inkEngineMode == InkEngineMode.MLKIT_ENHANCED &&
+                    mlKitBridge.state.value != MlKitModelState.READY_OFFLINE
+                ) {
+                    prefsRepo.setInkEngineMode(InkEngineMode.BUILTIN_DUAL)
+                }
+            }
         }
 
         reloadAppsAndSettings()
@@ -150,6 +172,7 @@ class SearchViewModel(application: Application) : AndroidViewModel(application) 
         super.onCleared()
         appCallbackHandle?.close()
         contactsObserverHandle?.close()
+        mlKitBridge.close()
     }
 
     fun onResumeResetAndRefresh() {
@@ -257,7 +280,16 @@ class SearchViewModel(application: Application) : AndroidViewModel(application) 
     ) {
         val rec = recognizer ?: return
         viewModelScope.launch(Dispatchers.Default) {
-            val rawCandidates = rec.recognize(strokes, maxCandidates = 10)
+            val useMlKit = mlKitBridge.isSupported &&
+                preferences.value.inkEngineMode == InkEngineMode.MLKIT_ENHANCED &&
+                mlKitBridge.state.value == MlKitModelState.READY_OFFLINE
+
+            val rawCandidates = if (useMlKit) {
+                mlKitBridge.recognizeAlphanumeric(strokes, maxCandidates = 10)
+                    .ifEmpty { rec.recognize(strokes, maxCandidates = 10) }
+            } else {
+                rec.recognize(strokes, maxCandidates = 10)
+            }
             if (rawCandidates.isEmpty()) return@launch
             val decision = SearchEngine.resolveRecognitionChoice(
                 rawCandidates = rawCandidates,
@@ -448,4 +480,24 @@ class SearchViewModel(application: Application) : AndroidViewModel(application) 
     fun setSearchIconPacks(enabled: Boolean) = prefsRepo.setSearchIconPacks(enabled)
     fun setSmartRanking(enabled: Boolean) = prefsRepo.setSmartRanking(enabled)
     fun setWritingSpeedDelay(delayMs: Long) = prefsRepo.setWritingSpeedDelay(delayMs)
+
+    fun setInkEngineMode(mode: InkEngineMode) {
+        if (mode == InkEngineMode.MLKIT_ENHANCED && mlKitBridge.state.value != MlKitModelState.READY_OFFLINE) {
+            return
+        }
+        prefsRepo.setInkEngineMode(mode)
+    }
+
+    fun downloadMlKitModelOnce() {
+        if (!mlKitBridge.isSupported) return
+        mlKitBridge.downloadModelOnce {
+            prefsRepo.setInkEngineMode(InkEngineMode.MLKIT_ENHANCED)
+        }
+    }
+
+    fun deleteMlKitModel() {
+        if (!mlKitBridge.isSupported) return
+        prefsRepo.setInkEngineMode(InkEngineMode.BUILTIN_DUAL)
+        mlKitBridge.deleteDownloadedModel()
+    }
 }

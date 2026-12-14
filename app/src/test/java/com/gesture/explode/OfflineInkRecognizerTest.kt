@@ -19,11 +19,20 @@ class OfflineInkRecognizerTest {
         @JvmStatic
         @BeforeClass
         fun setUpClass() {
-            val modelFile = listOf(
+            val cnnFile = listOf(
                 File("src/main/assets/emnist_cnn.bin"),
                 File("app/src/main/assets/emnist_cnn.bin")
             ).first { it.exists() }
-            recognizer = FileInputStream(modelFile).use { OfflineInkRecognizer.load(it) }
+            val transformerFile = listOf(
+                File("src/main/assets/stroke_transformer_alnum.bin"),
+                File("app/src/main/assets/stroke_transformer_alnum.bin")
+            ).first { it.exists() }
+
+            recognizer = FileInputStream(cnnFile).use { cnnIn ->
+                FileInputStream(transformerFile).use { trIn ->
+                    OfflineInkRecognizer.load(cnnIn, trIn)
+                }
+            }
         }
     }
 
@@ -149,6 +158,64 @@ class OfflineInkRecognizerTest {
                     line(0.80f, 0.20f, 0.20f, 0.80f) +
                     line(0.20f, 0.80f, 0.80f, 0.80f)
             )
+        )
+    }
+
+    @Test
+    fun dualStreamTrajectoryDisambiguatesCursivePairs() {
+        // s (1-stroke smooth S curve)
+        assertRecognizedInTop(
+            "s",
+            listOf(
+                arc(0.50f, 0.30f, 0.24f, 0.18f, -25f, -255f) +
+                    arc(0.50f, 0.68f, 0.25f, 0.19f, -85f, 155f)
+            ),
+            maxRank = 2
+        )
+        // 5 (2-stroke: down+belly, then top bar)
+        assertRecognizedInTop(
+            "5",
+            listOf(
+                line(0.28f, 0.15f, 0.26f, 0.46f) + arc(0.50f, 0.66f, 0.28f, 0.22f, -120f, 150f),
+                line(0.28f, 0.15f, 0.78f, 0.15f)
+            ),
+            maxRank = 2
+        )
+        // w
+        assertRecognizedInTop(
+            "w",
+            listOf(
+                line(0.15f, 0.20f, 0.32f, 0.85f) +
+                    line(0.32f, 0.85f, 0.50f, 0.35f) +
+                    line(0.50f, 0.35f, 0.68f, 0.85f) +
+                    line(0.68f, 0.85f, 0.85f, 0.20f)
+            ),
+            maxRank = 2
+        )
+        // v vs u
+        assertRecognizedInTop(
+            "v",
+            listOf(line(0.20f, 0.20f, 0.50f, 0.85f) + line(0.50f, 0.85f, 0.80f, 0.20f)),
+            maxRank = 2
+        )
+        assertRecognizedInTop(
+            "u",
+            listOf(
+                line(0.24f, 0.22f, 0.24f, 0.68f) +
+                    arc(0.50f, 0.68f, 0.26f, 0.20f, 180f, 0f) +
+                    line(0.76f, 0.68f, 0.76f, 0.22f) +
+                    line(0.76f, 0.22f, 0.76f, 0.86f)
+            ),
+            maxRank = 2
+        )
+        // d (loop on bottom-left + tall right ascender)
+        assertRecognizedInTop(
+            "d",
+            listOf(
+                arc(0.42f, 0.68f, 0.22f, 0.20f, -30f, -330f) +
+                    line(0.64f, 0.12f, 0.64f, 0.88f)
+            ),
+            maxRank = 2
         )
     }
 }

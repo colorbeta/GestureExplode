@@ -2,6 +2,7 @@ package com.gesture.explode.data
 
 import android.content.Context
 import androidx.core.content.edit
+import com.gesture.explode.domain.InkEngineMode
 import com.gesture.explode.ui.theme.ThemeMode
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -18,7 +19,8 @@ data class UserPreferences(
     val searchSettingsEnabled: Boolean,
     val searchIconPacksEnabled: Boolean,
     val smartRankingEnabled: Boolean,
-    val writingSpeedDelay: Long
+    val writingSpeedDelay: Long,
+    val inkEngineMode: InkEngineMode
 )
 
 class PreferencesRepository(context: Context) {
@@ -42,7 +44,8 @@ class PreferencesRepository(context: Context) {
         searchSettingsEnabled = prefs.getBoolean("search_settings", true),
         searchIconPacksEnabled = prefs.getBoolean("search_icon_packs", false),
         smartRankingEnabled = prefs.getBoolean("smart_ranking", true),
-        writingSpeedDelay = prefs.getLong("writing_delay", 500L)
+        writingSpeedDelay = prefs.getLong("writing_delay", 500L),
+        inkEngineMode = InkEngineMode.fromPref(prefs.getString("ink_engine_mode", InkEngineMode.BUILTIN_DUAL.prefValue))
     )
 
     private fun readUsageMap(): Map<String, UsageRecord> {
@@ -109,6 +112,11 @@ class PreferencesRepository(context: Context) {
     fun setWritingSpeedDelay(delayMs: Long) {
         prefs.edit { putLong("writing_delay", delayMs) }
         _preferences.update { it.copy(writingSpeedDelay = delayMs) }
+    }
+
+    fun setInkEngineMode(mode: InkEngineMode) {
+        prefs.edit { putString("ink_engine_mode", mode.prefValue) }
+        _preferences.update { it.copy(inkEngineMode = mode) }
     }
 
     fun recordLaunch(uniqueKey: String, nowMs: Long = System.currentTimeMillis()) {

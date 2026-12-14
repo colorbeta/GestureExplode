@@ -12,17 +12,17 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * Zero-permission, purely offline single-character handwriting recognizer.
- *
- * Uses a quantized EMNIST Balanced 47-class CNN (`assets/emnist_cnn.bin`, ~920 KB)
- * derived from MIT-licensed `shahriar-ahmed-seam/HandwrittenCharacterRecognition`
- * (EMNIST Balanced dataset, Cohen et al. 2017), combined with online stroke geometry
- * disambiguation for touchscreen gestures.
+ * Zero-permission, purely offline Dual-Stream single-character handwriting recognizer (`0-9`, `a-z`):
+ * 1) Online Trajectory Stream (`StrokeTransformerRecognizer`, `assets/stroke_transformer_alnum.bin`)
+ *    capturing stroke order, direction, and sequential pen-up/pen-down dynamics.
+ * 2) Spatial Visual Stream (`EMNIST Balanced CNN`, `assets/emnist_cnn.bin`) preserving glyph aspect ratio
+ *    and ascender/descender proportions, combined with touchscreen geometry priors.
  */
-data class StrokePoint(val x: Float, val y: Float)
+data class StrokePoint(val x: Float, val y: Float, val tMs: Long = 0L)
 
 class OfflineInkRecognizer private constructor(
-    private val weights: ModelWeights
+    private val weights: ModelWeights,
+    private val strokeTransformer: StrokeTransformerRecognizer? = null
 ) {
     private class ModelWeights(
         val c1W: FloatArray,
@@ -59,6 +59,7 @@ class OfflineInkRecognizer private constructor(
     private val bufHidden = FloatArray(256)
     private val bufLogits = FloatArray(47)
     private val bufProbs = FloatArray(47)
+    private val bufTrajProbs36 = FloatArray(36)
     private val bufRaster = FloatArray(784)
     private val bufCentered = FloatArray(784)
 
@@ -81,6 +82,34 @@ class OfflineInkRecognizer private constructor(
                     max(pU, pL) + 0.15f * min(pU, pL)
                 } else {
                     bufProbs[upperIdx]
+                }
+            }
+
+            // Fuse with Online Trajectory StrokeTransformer stream when available
+            val transformer = strokeTransformer
+            if (transformer != null) {
+                transformer.predictProbs36(nonEmptyStrokes, bufTrajProbs36)
+                var minX = Float.POSITIVE_INFINITY
+                var minY = Float.POSITIVE_INFINITY
+                var maxX = Float.NEGATIVE_INFINITY
+                var maxY = Float.NEGATIVE_INFINITY
+                for (st in nonEmptyStrokes) {
+                    for (pt in st) {
+                        if (pt.x < minX) minX = pt.x
+                        if (pt.y < minY) minY = pt.y
+                        if (pt.x > maxX) maxX = pt.x
+                        if (pt.y > maxY) maxY = pt.y
+                    }
+                }
+                val w = maxX - minX
+                val h = maxY - minY
+                val span = max(w, h).coerceAtLeast(16f)
+                val thinness = min(w, h) / span
+                // Narrow 1D strokes (e.g. '1', 'l', 'i') rely more on aspect-preserving CNN
+                val trajWeight = if (thinness < 0.22f) 0.25f else 0.56f
+                val cnnWeight = 1f - trajWeight
+                for (i in 0 until 36) {
+                    scores[i] = cnnWeight * scores[i] + trajWeight * bufTrajProbs36[i]
                 }
             }
 
@@ -532,7 +561,10 @@ class OfflineInkRecognizer private constructor(
             else -> 0
         }
 
-        fun load(inputStream: InputStream): OfflineInkRecognizer {
+        fun load(
+            inputStream: InputStream,
+            transformerStream: InputStream? = null
+        ): OfflineInkRecognizer {
             val bytes = BufferedInputStream(inputStream).use { it.readBytes() }
             val buf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
 
@@ -582,8 +614,10 @@ class OfflineInkRecognizer private constructor(
             val d2W = readFp16Array(47 * 256)
             val d2B = readFp32Array(47)
 
+            val transformer = transformerStream?.let { StrokeTransformerRecognizer.load(it) }
+
             return OfflineInkRecognizer(
-                ModelWeights(
+                weights = ModelWeights(
                     c1W = c1W, c1B = c1B,
                     c2W = c2W, c2B = c2B,
                     bn1Mul = bn1Mul, bn1Add = bn1Add,
@@ -593,7 +627,8 @@ class OfflineInkRecognizer private constructor(
                     d1Scales = d1Scales, d1Q = d1Q, d1B = d1B,
                     bn3Mul = bn3Mul, bn3Add = bn3Add,
                     d2W = d2W, d2B = d2B
-                )
+                ),
+                strokeTransformer = transformer
             )
         }
 

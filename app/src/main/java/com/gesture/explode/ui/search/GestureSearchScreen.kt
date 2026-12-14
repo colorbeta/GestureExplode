@@ -316,6 +316,8 @@ fun GestureSearchScreen(viewModel: SearchViewModel) {
     val isReady by viewModel.isModelReady.collectAsState()
     val hasContactPermission by viewModel.hasContactPermission.collectAsState()
     val hasShortcutHostPermission by viewModel.hasShortcutHostPermission.collectAsState()
+    val mlKitState by viewModel.mlKitState.collectAsState()
+    val mlKitError by viewModel.mlKitError.collectAsState()
     val searchQuery by viewModel.searchQuery.collectAsState()
     val lastCandidates by viewModel.lastCandidates.collectAsState()
     val filteredItems by viewModel.filteredItems.collectAsState()
@@ -506,6 +508,22 @@ fun GestureSearchScreen(viewModel: SearchViewModel) {
                 onSearchIconPacksChange = viewModel::setSearchIconPacks,
                 smartRankingEnabled = prefs.smartRankingEnabled,
                 onSmartRankingChange = viewModel::setSmartRanking,
+                inkEngineMode = prefs.inkEngineMode,
+                onInkEngineModeChange = {
+                    viewModel.setInkEngineMode(it)
+                    view.triggerHaptic(currentHapticsEnabled, HapticFeedbackConstants.CLOCK_TICK, currentHapticStrength)
+                },
+                mlKitSupported = viewModel.mlKitSupported,
+                mlKitState = mlKitState,
+                mlKitError = mlKitError,
+                onDownloadMlKitModel = {
+                    view.triggerHaptic(currentHapticsEnabled, HapticFeedbackConstants.CONFIRM, currentHapticStrength)
+                    viewModel.downloadMlKitModelOnce()
+                },
+                onDeleteMlKitModel = {
+                    view.triggerHaptic(currentHapticsEnabled, HapticFeedbackConstants.CLOCK_TICK, currentHapticStrength)
+                    viewModel.deleteMlKitModel()
+                },
                 writingSpeedDelay = prefs.writingSpeedDelay,
                 onWritingSpeedChange = {
                     viewModel.setWritingSpeedDelay(it)
@@ -856,9 +874,11 @@ fun GestureSearchScreen(viewModel: SearchViewModel) {
                                         isInScrollSession = false
                                         currentPath.clear()
                                         val strokePts = ArrayList<StrokePoint>(pendingPoints.size + 16)
+                                        var replayT = downUptime
                                         for (pt in pendingPoints) {
                                             currentPath.add(pt)
-                                            strokePts.add(StrokePoint(pt.x, pt.y))
+                                            strokePts.add(StrokePoint(pt.x, pt.y, replayT))
+                                            replayT += 8L
                                         }
                                         refs.activeStrokePoints = strokePts
                                         view.triggerHaptic(
@@ -1009,11 +1029,11 @@ fun GestureSearchScreen(viewModel: SearchViewModel) {
                                                     change.historical.forEach { hist ->
                                                         currentPath.add(hist.position)
                                                         refs.activeStrokePoints?.add(
-                                                            StrokePoint(hist.position.x, hist.position.y)
+                                                            StrokePoint(hist.position.x, hist.position.y, hist.uptimeMillis)
                                                         )
                                                     }
                                                     currentPath.add(pos)
-                                                    refs.activeStrokePoints?.add(StrokePoint(pos.x, pos.y))
+                                                    refs.activeStrokePoints?.add(StrokePoint(pos.x, pos.y, change.uptimeMillis))
                                                     change.consume()
                                                 }
                                             }

@@ -9,17 +9,14 @@ val signingPropsFile = rootProject.file("signing.properties")
 
 android {
     namespace = "com.gesture.explode"
-    // 回退到 34，直接使用本地已有的 SDK，绕过网络下载
     compileSdk = 34
 
     defaultConfig {
         applicationId = "com.gesture.explode"
         minSdk = 34
-        // 回退到 34
         targetSdk = 34
-        //内部测试版本号
-        versionCode = 261129
-        versionName = "2.0"
+        versionCode = 261214
+        versionName = "2.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -93,4 +90,5 @@ dependencies {
     debugImplementation(libs.androidx.compose.ui.test.manifest)
 
     implementation("com.belerweb:pinyin4j:2.5.1")
+    implementation(libs.digital.ink.recognition)
 }
